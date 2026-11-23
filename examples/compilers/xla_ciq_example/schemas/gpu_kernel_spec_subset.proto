@@ -1,0 +1,155 @@
+// Read-only subset of XLA's GpuKernelSpecProto, used to parse the
+// `// GpuKernelSpec: ...` header that XLA writes at the top of dumped PTX
+// (openxla/xla#53032). Field names and numbers are copied from openxla/xla
+// (Apache-2.0) at commit 4eb573dcd4857ee03095c34154a3727ef88b51fe:
+//
+//   xla/backends/gpu/codegen/gpu_kernel_spec.proto   GpuKernelSpecProto
+//   xla/service/gpu/launch_dimensions.proto          LaunchDimensionsProto
+//   xla/stream_executor/launch_dim.proto             Dim3DProto, *DimProto
+//   xla/codegen/emitters/kernel_arguments.proto      KernelArgument(s)Proto
+//   xla/xla_data.proto                               ShapeProto, PrimitiveType
+//   xla/stream_executor/gpu/tma_metadata.proto       Tma*Proto
+//
+// Only the fields this example reads are declared. The header is parsed as
+// protobuf text format with unknown fields ignored, so fields omitted here
+// (buffer slices, layouts, argument positions) are skipped. Enum types are
+// copied in full because text format rejects unknown enum value names.
+// Upstream messages live in several packages; one local package is used here
+// because text format matches on field names, not package names.
+
+syntax = "proto3";
+
+package xla_ciq.xla_subset;
+
+enum PrimitiveType {
+  PRIMITIVE_TYPE_INVALID = 0;
+  PRED = 1;
+  S1 = 30;
+  S2 = 26;
+  S4 = 21;
+  S8 = 2;
+  S16 = 3;
+  S32 = 4;
+  S64 = 5;
+  U1 = 31;
+  U2 = 27;
+  U4 = 22;
+  U8 = 6;
+  U16 = 7;
+  U32 = 8;
+  U64 = 9;
+  F16 = 10;
+  F32 = 11;
+  BF16 = 16;
+  F64 = 12;
+  F8E5M2 = 19;
+  F8E4M3 = 28;
+  F8E4M3FN = 20;
+  F8E4M3B11FNUZ = 23;
+  F8E3M4 = 29;
+  F8E5M2FNUZ = 24;
+  F8E4M3FNUZ = 25;
+  F4E2M1FN = 32;
+  F8E8M0FNU = 33;
+  F6E3M2FN = 35;
+  F6E2M3FN = 36;
+  C64 = 15;
+  C128 = 18;
+  TUPLE = 13;
+  OPAQUE_TYPE = 14;
+  TOKEN = 17;
+  BUFFER = 34;
+}
+
+message ShapeProto {
+  PrimitiveType element_type = 2;
+  repeated int64 dimensions = 3;
+  repeated ShapeProto tuple_shapes = 4;
+}
+
+message KernelArgumentProto {
+  ShapeProto shape = 1;
+  bool aliased = 3;
+  int64 alignment = 4;
+  bool written = 5;
+  bool invariant = 6;
+  int64 slice_index = 7;
+}
+
+message KernelArgumentsProto {
+  repeated KernelArgumentProto args = 1;
+}
+
+message Dim3DProto {
+  int64 x = 1;
+  int64 y = 2;
+  int64 z = 3;
+}
+
+message ThreadDimProto {
+  Dim3DProto coordinates = 1;
+}
+
+message BlockDimProto {
+  Dim3DProto coordinates = 2;
+}
+
+message ClusterDimProto {
+  Dim3DProto coordinates = 3;
+}
+
+message LaunchDimensionsProto {
+  BlockDimProto block_counts = 1;
+  ThreadDimProto thread_counts_per_block = 2;
+  optional ClusterDimProto cluster_dims = 3;
+}
+
+message TmaDescriptorProto {
+  enum TmaInterleave {
+    INTERLEAVE_NONE = 0;
+    INTERLEAVE_BYTES16 = 1;
+    INTERLEAVE_BYTES32 = 2;
+  }
+
+  enum TmaSwizzle {
+    SWIZZLE_NONE = 0;
+    SWIZZLE_BYTES32 = 1;
+    SWIZZLE_BYTES64 = 2;
+    SWIZZLE_BYTES128 = 3;
+  }
+
+  enum TmaL2Promotion {
+    L2_PROMOTION_NONE = 0;
+    L2_PROMOTION_BYTES64 = 1;
+    L2_PROMOTION_BYTES128 = 2;
+    L2_PROMOTION_BYTES256 = 3;
+  }
+
+  enum TmaFloatOobFill {
+    FLOAT_OOB_FILL_NONE = 0;
+    FLOAT_OOB_FILL_NAN_REQUEST_ZERO_FMA = 1;
+  }
+
+  int64 element_size = 1;
+  repeated int64 global_dims = 2;
+  repeated int64 global_strides = 3;
+  repeated int32 box_dims = 4;
+  repeated int32 element_strides = 5;
+  TmaInterleave interleave = 6;
+  TmaSwizzle swizzle = 7;
+  TmaL2Promotion l2_promotion = 8;
+  TmaFloatOobFill float_oob_fill = 9;
+}
+
+message TmaMetadataProto {
+  map<int64, TmaDescriptorProto> arg_index_to_tma_info = 1;
+}
+
+message GpuKernelSpecProto {
+  string name = 1;
+  LaunchDimensionsProto launch_dimensions = 2;
+  KernelArgumentsProto kernel_arguments = 3;
+  optional int64 scratch_bytes = 4;
+  bool use_pdl = 5;
+  optional TmaMetadataProto tma_metadata = 6;
+}

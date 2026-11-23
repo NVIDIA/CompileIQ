@@ -1,10 +1,10 @@
 """Sweep TMA descriptor tiles as CompileIQ search knobs.
 
 The PTX for a TMA kernel is compiled against a fixed shared-memory layout, so
-the host-side ``CUtensorMap`` box must match what the emitter assumed. When the
-dump does not record that box (typical for load descriptors), CompileIQ can
-search over legal box sizes and swizzle modes jointly with the PTXAS ACF space
-via a multi-config search: ``[PtxasSearchSpace, tile_dict]``.
+the host-side ``CUtensorMap`` box must match what the emitter assumed. When a
+layout is hand-written rather than read from XLA's GpuKernelSpec header,
+CompileIQ can search over legal box sizes and swizzle modes jointly with the
+PTXAS ACF space via a multi-config search: ``[PtxasSearchSpace, tile_dict]``.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ def legal_box_sizes(
 ) -> list[int]:
     """Positive box sizes that fit `dim` and satisfy TMA alignment when innermost.
 
-    When a seed box is known (dump or ``--tensor-maps``), only that value and
+    When a seed box is known (GpuKernelSpec header or ``--tensor-maps``), only that value and
     one octave nearby are offered. Otherwise every legal power-of-two up to
     ``dim`` is allowed so a cold search can still discover a working tile.
     """
@@ -150,8 +150,9 @@ def build_tile_search_space(
 def default_sweep_indices(specs: dict[int, TensorMapSpec]) -> tuple[int, ...]:
     """Prefer sweeping guessed/file layouts; fall back to every descriptor.
 
-    Dump-inferred *store* tiles are usually authoritative. Load layouts from
-    ``--tensor-maps`` are the ones we do not trust, so they are swept first.
+    Layouts from XLA's GpuKernelSpec header are what XLA launches with.
+    Hand-written layouts from ``--tensor-maps`` are the ones we do not trust,
+    so they are swept first.
     """
     guessed = [
         index

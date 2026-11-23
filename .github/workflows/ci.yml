@@ -245,7 +245,7 @@ jobs:
         shell: bash
         run: |
           ./scripts/generate_proto.sh
-          git diff --exit-code -- src/xla_ciq/xla_ciq_bundle_pb2.py
+          git diff --exit-code -- src/xla_ciq/compileiq_db_pb2.py src/xla_ciq/gpu_kernel_spec_subset_pb2.py
 
   validate-binary-ss:
     name: Validate Binary Search Spaces

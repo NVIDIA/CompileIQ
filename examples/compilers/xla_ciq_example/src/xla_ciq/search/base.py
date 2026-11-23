@@ -9,4 +9,4 @@ from xla_ciq.search.types import SearchRequest, SearchResult
 
 class SearchEngine(Protocol):
     def run(self, request: SearchRequest) -> SearchResult:
-        """Run a search for one kernel/shape and return ACF bytes."""
+        """Run a search for one kernel and return ACF bytes."""

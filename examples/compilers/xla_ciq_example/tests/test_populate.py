@@ -5,217 +5,161 @@ from pathlib import Path
 import pytest
 
 from xla_ciq.cli import main
-from xla_ciq.bundle import load_bundle
-from xla_ciq.fingerprint import content_id, fingerprint
+from xla_ciq.commands.populate import _beats_baseline
+from xla_ciq.db import find_acf, load_db
+from xla_ciq.search.types import SearchResult
 
-FIXTURES = Path(__file__).parent / "fixtures"
+from tests.conftest import (
+    DEMO_FINGERPRINT,
+    DEMO_PTX,
+    DUMP_DIR,
+    NO_HEADER_PTX,
+    OTHER_PTX,
+    populate_argv,
+)
 
 
-def test_populate_creates_bundle(tmp_path: Path, capsys):
-    bundle = tmp_path / "out.bundle"
-    ptx = FIXTURES / "sample.ptx"
-    code = main(
-        [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "fusion_demo",
-            "--input",
-            str(ptx),
-            "--shapes",
-            "f32[1024],f32[2048]",
-            "--mock",
-        ]
-    )
+def _populate(db: Path, *extra: str) -> int:
+    return main(populate_argv(str(db), "--input", str(DEMO_PTX), *extra))
+
+
+def test_populate_writes_compileiq_db_keyed_by_unescaped_fingerprint(tmp_path, capsys):
+    db = tmp_path / "compileiq.db.pb"
+    assert _populate(db) == 0
     captured = capsys.readouterr()
-    assert code == 0
     assert "MOCK:" in captured.err
-    assert bundle.is_file()
-    loaded = load_bundle(bundle)
-    assert len(loaded.fingerprint_to_control_file_id) == 2
-    assert len(loaded.control_files) == 2
-    assert captured.out.count("added:") == 2
-    content_ids = set(loaded.control_files.keys())
-    assert len(content_ids) == 2
-    for fp, meta in loaded.fingerprint_to_metadata.items():
-        assert meta.kernel_name == "fusion_demo"
-        assert meta.shape in {"f32[1024]", "f32[2048]"}
-        assert not meta.has_timing
+    assert "added: kernel=fusion_demo" in captured.out
+    # Printed escaped so a terminal shows the same text as the PTX comment.
+    assert 'fingerprint=fusion_demo\\001\\"v1\\"' in captured.out
+
+    loaded = load_db(db)
+    assert loaded.format_version == 0
+    assert list(loaded.control_files) == [DEMO_FINGERPRINT]
+    (acf,) = loaded.control_files[DEMO_FINGERPRINT].files
+    assert acf.gpu_arch == "sm_90a"
+    assert acf.cuda_version == "13.5.0"
+    assert acf.content.startswith(b"MOCK-ACF-v2\n")
 
 
-def test_populate_preserves_without_replace(tmp_path: Path, capsys):
-    bundle = tmp_path / "out.bundle"
-    ptx = FIXTURES / "sample.ptx"
-    args = [
-        "bundle",
-        "populate",
-        str(bundle),
-        "--kernel-name",
-        "fusion_demo",
-        "--input",
-        str(ptx),
-        "--shapes",
-        "f32[1]",
-        "--mock",
-    ]
-    assert main(args) == 0
-    first = load_bundle(bundle)
-    first_cid = next(iter(first.control_files))
-    capsys.readouterr()  # clear first-run output
+def test_populate_normalizes_cuda_version_and_arch(tmp_path):
+    db = tmp_path / "db.pb"
+    assert _populate(db, "--cuda-version", "13.6.0", "--arch", "sm_100a") == 0
+    (acf,) = load_db(db).control_files[DEMO_FINGERPRINT].files
+    assert (acf.gpu_arch, acf.cuda_version) == ("sm_100a", "13.6.0")
 
-    # Same shape → same fingerprint → skip search and preserve mapping.
-    assert main(args) == 0
+
+@pytest.mark.parametrize(
+    ("option", "value", "message"),
+    [
+        ("--cuda-version", "13.5.1", "non-zero patch"),
+        ("--cuda-version", "13", "expected X.Y"),
+        ("--arch", "90a", "ptxas target name"),
+    ],
+)
+def test_populate_rejects_values_xla_would_never_match(tmp_path, capsys, option, value, message):
+    db = tmp_path / "db.pb"
+    assert _populate(db, option, value) == 2
+    assert message in capsys.readouterr().err
+    assert not db.exists()
+
+
+def test_populate_text_format_when_suffix_says_so(tmp_path):
+    db = tmp_path / "compileiq.textproto"
+    assert _populate(db) == 0
+    text = db.read_text()
+    assert 'key: "fusion_demo\\001\\"v1\\""' in text
+    assert 'cuda_version: "13.5.0"' in text
+    assert find_acf(load_db(db), DEMO_FINGERPRINT, gpu_arch="sm_90a", cuda_version="13.5")
+
+
+def test_populate_preserves_without_replace(tmp_path, capsys):
+    db = tmp_path / "db.pb"
+    assert _populate(db) == 0
+    first = load_db(db)
+    capsys.readouterr()
+
+    assert _populate(db) == 0
     captured = capsys.readouterr()
     assert "preserved:" in captured.out
-    assert "ACF already exists" in captured.err
     assert "search skipped" in captured.err
     assert "--replace" in captured.err
     assert "MOCK:" not in captured.err
-    second = load_bundle(bundle)
-    assert next(iter(second.control_files)) == first_cid
-    assert len(second.fingerprint_to_control_file_id) == 1
+    assert load_db(db) == first
 
 
-def test_populate_skips_existing_runs_new_shapes(tmp_path: Path, capsys):
-    bundle = tmp_path / "out.bundle"
-    ptx = FIXTURES / "sample.ptx"
-    assert (
-        main(
-            [
-                "bundle",
-                "populate",
-                str(bundle),
-                "--kernel-name",
-                "fusion_demo",
-                "--input",
-                str(ptx),
-                "--shapes",
-                "f32[1]",
-                "--mock",
-            ]
-        )
-        == 0
-    )
-    capsys.readouterr()
-    assert (
-        main(
-            [
-                "bundle",
-                "populate",
-                str(bundle),
-                "--kernel-name",
-                "fusion_demo",
-                "--input",
-                str(ptx),
-                "--shapes",
-                "f32[1],f32[2]",
-                "--mock",
-            ]
-        )
-        == 0
-    )
-    captured = capsys.readouterr()
-    assert "ACF already exists for shape=f32[1]" in captured.err
-    assert "search skipped" in captured.err
-    assert "MOCK: shape=f32[2]" in captured.err
-    assert "MOCK: shape=f32[1]" not in captured.err
-    assert "preserved:" in captured.out
-    assert "added:" in captured.out
-    loaded = load_bundle(bundle)
-    assert len(loaded.fingerprint_to_control_file_id) == 2
-
-
-def test_populate_different_shapes_are_distinct(tmp_path: Path):
-    bundle = tmp_path / "out.bundle"
-    ptx = FIXTURES / "sample.ptx"
-    assert (
-        main(
-            [
-                "bundle",
-                "populate",
-                str(bundle),
-                "--kernel-name",
-                "fusion_demo",
-                "--input",
-                str(ptx),
-                "--shapes",
-                "f32[1]",
-                "--mock",
-            ]
-        )
-        == 0
-    )
-    assert (
-        main(
-            [
-                "bundle",
-                "populate",
-                str(bundle),
-                "--kernel-name",
-                "fusion_demo",
-                "--input",
-                str(ptx),
-                "--shapes",
-                "f32[2]",
-                "--mock",
-            ]
-        )
-        == 0
-    )
-    loaded = load_bundle(bundle)
-    assert len(loaded.fingerprint_to_control_file_id) == 2
-    assert len(loaded.control_files) == 2
-
-
-def test_populate_replace(tmp_path: Path, capsys):
-    bundle = tmp_path / "out.bundle"
-    ptx = FIXTURES / "sample.ptx"
-
-    def args(*extra: str) -> list[str]:
-        return [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "fusion_demo",
-            "--input",
-            str(ptx),
-            "--shapes",
-            "f32[1]",
-            "--mock",
-            *extra,
-        ]
-
-    assert main(args()) == 0
-    first_cid = next(iter(load_bundle(bundle).control_files))
-    assert main(args("--replace")) == 0
+def test_populate_replace(tmp_path, capsys):
+    db = tmp_path / "db.pb"
+    assert _populate(db) == 0
+    assert _populate(db, "--replace") == 0
     assert "replaced:" in capsys.readouterr().out
-    loaded = load_bundle(bundle)
-    assert len(loaded.fingerprint_to_control_file_id) == 1
-    assert next(iter(loaded.control_files)) == first_cid
+    assert len(load_db(db).control_files[DEMO_FINGERPRINT].files) == 1
 
 
-def test_populate_rejects_bad_input(tmp_path: Path):
-    bundle = tmp_path / "out.bundle"
-    bad = tmp_path / "x.txt"
-    bad.write_text("nope")
-    code = main(
-        [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "k",
-            "--input",
-            str(bad),
-            "--shapes",
-            "f32[1]",
-            "--mock",
-        ]
-    )
-    assert code == 2
-    assert not bundle.exists()
+def test_populate_adds_a_second_arch_and_version_under_one_fingerprint(tmp_path):
+    db = tmp_path / "db.pb"
+    assert _populate(db) == 0
+    assert _populate(db, "--arch", "sm_100a") == 0
+    assert _populate(db, "--cuda-version", "13.6") == 0
+    files = load_db(db).control_files[DEMO_FINGERPRINT].files
+    assert sorted((f.gpu_arch, f.cuda_version) for f in files) == [
+        ("sm_100a", "13.5.0"),
+        ("sm_90a", "13.5.0"),
+        ("sm_90a", "13.6.0"),
+    ]
+
+
+def test_populate_from_dump_dir_skips_ptx_without_header(tmp_path, capsys):
+    db = tmp_path / "db.pb"
+    assert main(populate_argv(str(db), "--dump-dir", str(DUMP_DIR))) == 0
+    captured = capsys.readouterr()
+    assert "no GpuKernelSpec header, skipped" in captured.err
+    assert "module_0003.no_spec" in captured.err
+    assert sorted(load_db(db).control_files) == [DEMO_FINGERPRINT, "fusion_other"]
+
+
+def test_populate_kernel_name_filter(tmp_path, capsys):
+    db = tmp_path / "db.pb"
+    argv = populate_argv(str(db), "--dump-dir", str(DUMP_DIR), "--kernel-name", "fusion_other")
+    assert main(argv) == 0
+    assert list(load_db(db).control_files) == ["fusion_other"]
+
+    argv = populate_argv(str(db), "--dump-dir", str(DUMP_DIR), "--kernel-name", "nope")
+    assert main(argv) == 2
+    assert "nope" in capsys.readouterr().err
+
+
+def test_populate_searches_a_repeated_fingerprint_once(tmp_path, capsys):
+    copy = tmp_path / "copy.ptx"
+    copy.write_text(DEMO_PTX.read_text())
+    db = tmp_path / "db.pb"
+    argv = populate_argv(str(db), "--input", str(DEMO_PTX), "--input", str(copy))
+    assert main(argv) == 0
+    captured = capsys.readouterr()
+    assert captured.err.count("MOCK: kernel=fusion_demo") == 1
+    assert "searched once" in captured.err
+
+
+def test_populate_requires_a_header(tmp_path, capsys):
+    db = tmp_path / "db.pb"
+    assert main(populate_argv(str(db), "--input", str(NO_HEADER_PTX))) == 2
+    err = capsys.readouterr().err
+    assert "no '// Fingerprint:' header" in err
+    assert not db.exists()
+
+
+def test_populate_requires_an_input(tmp_path, capsys):
+    db = tmp_path / "db.pb"
+    assert main(populate_argv(str(db))) == 2
+    assert "--input" in capsys.readouterr().err
+
+
+def test_populate_rejects_missing_and_non_ptx_input(tmp_path):
+    db = tmp_path / "db.pb"
+    assert main(populate_argv(str(db), "--input", str(tmp_path / "missing.ptx"))) == 2
+    mlir = tmp_path / "kernel.mlir"
+    mlir.write_text("module {}")
+    assert main(populate_argv(str(db), "--input", str(mlir))) == 2
+    assert not db.exists()
 
 
 @pytest.mark.parametrize(
@@ -224,253 +168,122 @@ def test_populate_rejects_bad_input(tmp_path: Path):
         ("--golden", "reference.bin"),
         ("--tolerance", "1e-3"),
         ("--timeout", "60"),
+        ("--shapes", "f32[1]"),
+        ("--block-size", "256"),
     ],
 )
-def test_populate_rejects_removed_options(
-    tmp_path: Path,
-    capsys,
-    removed_option: str,
-    value: str,
-):
-    bundle = tmp_path / "out.bundle"
-    ptx = FIXTURES / "sample.ptx"
-    code = main(
-        [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "fusion_demo",
-            "--input",
-            str(ptx),
-            "--shapes",
-            "f32[1]",
-            "--mock",
-            removed_option,
-            value,
-        ]
-    )
+def test_populate_rejects_removed_options(tmp_path, capsys, removed_option, value):
+    db = tmp_path / "db.pb"
+    code = _populate(db, removed_option, value)
     captured = capsys.readouterr()
     assert code == 2
     assert "No such option" in captured.err
     assert removed_option in captured.err
-    assert not bundle.exists()
-
-
-def test_populate_shapes_all_from_dump(tmp_path: Path, capsys):
-    bundle = tmp_path / "out.bundle"
-    dump = FIXTURES / "xla_dump"
-    ptx = dump / "module.ptx"
-    code = main(
-        [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "fusion_demo",
-            "--input",
-            str(ptx),
-            "--shapes",
-            "all",
-            "--dump-dir",
-            str(dump),
-            "--mock",
-        ]
-    )
-    captured = capsys.readouterr()
-    assert code == 0
-    assert "resolved --shapes all" in captured.err
-    assert "f32[1024,2048]" in captured.err
-    assert "f32[1024]" in captured.err
-    loaded = load_bundle(bundle)
-    assert len(loaded.fingerprint_to_control_file_id) == 2
-    assert captured.out.count("added:") == 2
-
-
-def test_populate_shapes_all_requires_dump_dir(tmp_path: Path, capsys):
-    bundle = tmp_path / "out.bundle"
-    ptx = FIXTURES / "sample.ptx"
-    code = main(
-        [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "fusion_demo",
-            "--input",
-            str(ptx),
-            "--shapes",
-            "all",
-            "--mock",
-        ]
-    )
-    captured = capsys.readouterr()
-    assert code == 2
-    assert "--dump-dir is required" in captured.err
-    assert not bundle.exists()
-
-
-def test_fingerprint_includes_shape():
-    data = b"abc"
-    a = fingerprint(
-        cuda_version="13.3",
-        arch="sm_90a",
-        source_bytes=data,
-        kernel_name="k",
-        shape="f32[1]",
-    )
-    b = fingerprint(
-        cuda_version="13.3",
-        arch="sm_90a",
-        source_bytes=data,
-        kernel_name="k",
-        shape="f32[1]",
-    )
-    c = fingerprint(
-        cuda_version="13.3",
-        arch="sm_90a",
-        source_bytes=data,
-        kernel_name="k",
-        shape="f32[2]",
-    )
-    assert a == b
-    assert a != c
-    assert len(a) == 64
-    assert content_id(b"x") != content_id(b"y")
+    assert not db.exists()
 
 
 def test_beats_baseline_policy():
-    from xla_ciq.commands.populate import _beats_baseline
-
     assert _beats_baseline(1.0, 0.9) is True
     assert _beats_baseline(1.0, 1.0) is False
     assert _beats_baseline(1.0, 1.1) is False
     assert _beats_baseline(None, 0.5) is True
 
 
-def test_populate_defaults_to_mock(tmp_path: Path, capsys):
-    bundle = tmp_path / "default-mock.bundle"
-
-    code = main(
-        [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "fusion_demo",
-            "--input",
-            str(FIXTURES / "sample.ptx"),
-            "--shapes",
-            "f32[1024]",
-        ]
-    )
-
-    assert code == 0
-    assert bundle.is_file()
+def test_populate_defaults_to_mock(tmp_path, capsys):
+    db = tmp_path / "db.pb"
+    assert main(["bundle", "populate", str(db), "--input", str(DEMO_PTX)]) == 0
+    assert db.is_file()
     assert "MOCK:" in capsys.readouterr().err
 
 
-def test_populate_skips_acf_when_slower_than_baseline(tmp_path: Path, monkeypatch, capsys):
-    from xla_ciq.search.types import SearchResult
+class _FixedEngine:
+    def __init__(self, result: SearchResult):
+        self.result = result
+        self.requests = []
 
-    class SlowEngine:
-        def run(self, request):
-            return SearchResult(
-                acf_bytes=b"slower-acf",
-                notes=["REAL: synthetic slower"],
-                score=0.20,
-                baseline_ms=0.10,
-            )
+    def run(self, request):
+        self.requests.append(request)
+        return self.result
 
+
+def _use_engine(monkeypatch, engine) -> None:
     monkeypatch.setattr(
-        "xla_ciq.commands.populate.get_search_engine",
-        lambda mock=False: SlowEngine(),
+        "xla_ciq.commands.populate.get_search_engine", lambda mock=False: engine
     )
-    bundle = tmp_path / "out.bundle"
-    ptx = FIXTURES / "sample.ptx"
-    code = main(
-        [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "fusion_demo",
-            "--input",
-            str(ptx),
-            "--shapes",
-            "f32[1024]",
-        ]
+
+
+def test_populate_passes_header_and_major_minor_to_search(tmp_path, monkeypatch):
+    engine = _FixedEngine(SearchResult(acf_bytes=b"acf", notes=[]))
+    _use_engine(monkeypatch, engine)
+    assert _populate(tmp_path / "db.pb", "--cuda-version", "13.5.0") == 0
+    (request,) = engine.requests
+    assert request.kernel_name == "fusion_demo"
+    assert request.header.fingerprint == DEMO_FINGERPRINT
+    assert request.cuda_version == "13.5"
+
+
+def test_populate_skips_acf_when_slower_than_baseline(tmp_path, monkeypatch, capsys):
+    _use_engine(
+        monkeypatch,
+        _FixedEngine(SearchResult(acf_bytes=b"slower", notes=[], score=1.2, baseline_ms=1.0)),
     )
+    db = tmp_path / "db.pb"
+    assert _populate(db) == 0
     captured = capsys.readouterr()
-    assert code == 0
     assert "no_gain:" in captured.err
     assert "skipped_no_gain:" in captured.out
-    loaded = load_bundle(bundle)
-    assert len(loaded.fingerprint_to_control_file_id) == 0
-    assert len(loaded.control_files) == 0
+    assert not load_db(db).control_files
 
 
-def test_populate_keep_slower_acf(tmp_path: Path, monkeypatch, capsys):
-    from xla_ciq.search.types import SearchResult
-
-    class SlowEngine:
-        def run(self, request):
-            return SearchResult(
-                acf_bytes=b"slower-acf",
-                notes=[],
-                score=0.20,
-                baseline_ms=0.10,
-            )
-
-    monkeypatch.setattr(
-        "xla_ciq.commands.populate.get_search_engine",
-        lambda mock=False: SlowEngine(),
-    )
-    bundle = tmp_path / "out.bundle"
-    ptx = FIXTURES / "sample.ptx"
-    code = main(
-        [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "fusion_demo",
-            "--input",
-            str(ptx),
-            "--shapes",
-            "f32[1024]",
-            "--keep-slower-acf",
-        ]
-    )
-    assert code == 0
-    loaded = load_bundle(bundle)
-    assert len(loaded.fingerprint_to_control_file_id) == 1
-    assert content_id(b"slower-acf") in loaded.control_files
-
-
-def test_non_seed_tma_winner_leaves_existing_bundle_unchanged(
-    tmp_path: Path,
-    monkeypatch,
-    capsys,
+def test_populate_removes_existing_entry_when_new_search_has_no_gain(
+    tmp_path, monkeypatch, capsys
 ):
+    db = tmp_path / "db.pb"
+    assert _populate(db) == 0
+    _use_engine(
+        monkeypatch,
+        _FixedEngine(SearchResult(acf_bytes=b"slower", notes=[], score=1.2, baseline_ms=1.0)),
+    )
+    assert _populate(db, "--replace") == 0
+    assert "removed_no_gain:" in capsys.readouterr().out
+    assert not load_db(db).control_files
+
+
+def test_populate_keep_slower_acf(tmp_path, monkeypatch):
+    _use_engine(
+        monkeypatch,
+        _FixedEngine(SearchResult(acf_bytes=b"slower", notes=[], score=1.2, baseline_ms=1.0)),
+    )
+    db = tmp_path / "db.pb"
+    assert _populate(db, "--keep-slower-acf") == 0
+    acf = find_acf(load_db(db), DEMO_FINGERPRINT, gpu_arch="sm_90a", cuda_version="13.5")
+    assert acf.content == b"slower"
+
+
+def test_unlaunchable_kernel_is_left_out(tmp_path, monkeypatch, capsys):
+    from xla_ciq.search.types import UnlaunchableShapeError
+
+    class Unlaunchable:
+        def run(self, request):
+            if request.kernel_name == "fusion_other":
+                raise UnlaunchableShapeError("cluster launch")
+            return SearchResult(acf_bytes=b"acf", notes=[])
+
+    _use_engine(monkeypatch, Unlaunchable())
+    db = tmp_path / "db.pb"
+    argv = populate_argv(str(db), "--input", str(DEMO_PTX), "--input", str(OTHER_PTX))
+    assert main(argv) == 0
+    assert "skipped_unlaunchable: kernel=fusion_other" in capsys.readouterr().err
+    assert list(load_db(db).control_files) == [DEMO_FINGERPRINT]
+
+
+def test_non_seed_tma_winner_leaves_existing_db_unchanged(tmp_path, monkeypatch, capsys):
     from xla_ciq.search.compileiq_runtime import _require_seed_equivalent_winner
     from xla_ciq.xla.tensor_map import TensorMapSpec
 
-    bundle = tmp_path / "out.xla-ciq.bundle"
-    ptx = FIXTURES / "sample.ptx"
-    base_args = [
-        "bundle",
-        "populate",
-        str(bundle),
-        "--kernel-name",
-        "fusion_demo",
-        "--input",
-        str(ptx),
-        "--shapes",
-        "f32[1024]",
-    ]
-    assert main([*base_args, "--mock"]) == 0
-    before = bundle.read_bytes()
+    db = tmp_path / "db.pb"
+    assert _populate(db) == 0
+    before = db.read_bytes()
     capsys.readouterr()
 
     seed = TensorMapSpec(dtype="f32", dims=(64,), box=(16,), swizzle_bytes=0)
@@ -485,22 +298,20 @@ def test_non_seed_tma_winner_leaves_existing_bundle_unchanged(
             )
             raise AssertionError("non-seed winner unexpectedly accepted")
 
-    monkeypatch.setattr(
-        "xla_ciq.commands.populate.get_search_engine",
-        lambda mock=False: NonSeedWinnerEngine(),
+    _use_engine(monkeypatch, NonSeedWinnerEngine())
+    code = main(
+        ["bundle", "populate", str(db), "--input", str(DEMO_PTX), "--replace",
+         "--sweep-tensor-map-tiles"]
     )
-    code = main([*base_args, "--replace", "--sweep-tensor-map-tiles"])
     captured = capsys.readouterr()
-
     assert code == 1
     assert "winner=box=(32,),swizzle=0B" in captured.err
-    assert "Bundle not modified" in captured.err
-    assert bundle.read_bytes() == before
+    assert "CompileIqDb not modified" in captured.err
+    assert db.read_bytes() == before
 
 
-def test_seed_equivalent_tma_winner_is_serializable(tmp_path: Path, monkeypatch):
+def test_seed_equivalent_tma_winner_is_stored(tmp_path, monkeypatch):
     from xla_ciq.search.compileiq_runtime import _require_seed_equivalent_winner
-    from xla_ciq.search.types import SearchResult
     from xla_ciq.xla.tensor_map import TensorMapSpec
 
     seed = TensorMapSpec(dtype="f32", dims=(64,), box=(16,), swizzle_bytes=0)
@@ -508,32 +319,14 @@ def test_seed_equivalent_tma_winner_is_serializable(tmp_path: Path, monkeypatch)
     class SeedEquivalentWinnerEngine:
         def run(self, request):
             _require_seed_equivalent_winner(
-                seed_maps={0: seed},
-                winning_maps={0: seed},
-                sweep_indices=(0,),
+                seed_maps={0: seed}, winning_maps={0: seed}, sweep_indices=(0,)
             )
             return SearchResult(acf_bytes=b"seed-equivalent-acf", notes=[])
 
-    monkeypatch.setattr(
-        "xla_ciq.commands.populate.get_search_engine",
-        lambda mock=False: SeedEquivalentWinnerEngine(),
-    )
-    bundle = tmp_path / "out.xla-ciq.bundle"
-    code = main(
-        [
-            "bundle",
-            "populate",
-            str(bundle),
-            "--kernel-name",
-            "fusion_demo",
-            "--input",
-            str(FIXTURES / "sample.ptx"),
-            "--shapes",
-            "f32[1024]",
-            "--sweep-tensor-map-tiles",
-        ]
-    )
-
-    assert code == 0
-    loaded = load_bundle(bundle)
-    assert content_id(b"seed-equivalent-acf") in loaded.control_files
+    _use_engine(monkeypatch, SeedEquivalentWinnerEngine())
+    db = tmp_path / "db.pb"
+    assert main(
+        ["bundle", "populate", str(db), "--input", str(DEMO_PTX), "--sweep-tensor-map-tiles"]
+    ) == 0
+    acf = find_acf(load_db(db), DEMO_FINGERPRINT, gpu_arch="sm_90a", cuda_version="13.5")
+    assert acf.content == b"seed-equivalent-acf"

@@ -14,67 +14,61 @@ from xla_ciq.commands.populate import run_populate
 from xla_ciq.commands.xla_inspect import run_xla_inspect
 
 
+_CUDA_VERSION_HELP = (
+    "CUDA major.minor of the libnvptxcompiler XLA will use (13.5 or newer). "
+    "Stored as X.Y.0, which is the only form XLA matches"
+)
+_ARCH_HELP = "ptxas target name XLA reports for the GPU, e.g. sm_90a or sm_100a"
+
+
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
 @click.version_option(__version__, prog_name="xla-ciq")
 def cli() -> None:
-    """Experimental producer-side XLA/CompileIQ reference example."""
+    """Experimental producer for XLA's CompileIqDb (CompileIQ reference example)."""
 
 
 @cli.group("bundle")
 def bundle_group() -> None:
-    """Experimental ACF bundle operations."""
+    """Create, inspect, and re-measure an XLA CompileIqDb."""
 
 
 @bundle_group.command("populate")
-@click.argument("bundle", type=click.Path(path_type=Path))
-@click.option(
-    "--kernel-name",
-    required=True,
-    help=(
-        "Target kernel name within the input source "
-        "(single kernel per invoke; multi-kernel populate is not supported yet)"
-    ),
-)
+@click.argument("db_path", metavar="DB", type=click.Path(path_type=Path))
 @click.option(
     "--input",
-    "input_path",
-    required=True,
+    "inputs",
+    multiple=True,
     type=click.Path(path_type=Path),
-    help="Path to PTX source (required for real search; .mlir only with --mock)",
-)
-@click.option(
-    "--shapes",
-    required=True,
     help=(
-        "Comma-separated HLO-style shapes/sizes to tune, e.g. "
-        "f32[1024],f32[2048], or 'all' to use every shape found for "
-        "--kernel-name in --dump-dir. Each shape runs a separate search."
+        "Dumped PTX file with XLA's '// Fingerprint:' and '// GpuKernelSpec:' "
+        "header. Repeat for several kernels"
     ),
 )
 @click.option(
     "--dump-dir",
-    type=click.Path(path_type=Path, exists=True, file_okay=False),
+    type=click.Path(path_type=Path, file_okay=False),
     default=None,
-    help="XLA dump directory (required when --shapes all)",
+    help="XLA dump directory; every *.ptx with a header is tuned",
 )
-@click.option("--arch", default="sm_90a", show_default=True, help="Target GPU architecture")
 @click.option(
-    "--cuda-version",
-    default="13.3",
-    show_default=True,
-    help="CUDA version for fingerprint / PtxasSearchSpace",
+    "--kernel-name",
+    "kernel_names",
+    multiple=True,
+    help="Only tune these kernels (GpuKernelSpec name). Repeatable",
 )
+@click.option("--arch", default="sm_90a", show_default=True, help=_ARCH_HELP)
+@click.option("--cuda-version", default="13.5", show_default=True, help=_CUDA_VERSION_HELP)
 @click.option(
     "--replace",
     is_flag=True,
-    help="Replace an existing fingerprint mapping",
+    help="Replace an existing ACF for the same fingerprint, arch, and CUDA version",
 )
 @click.option(
     "--keep-slower-acf",
     is_flag=True,
     help=(
         "Store ACF even when re-measured tuned timing is not faster than baseline; "
-        "default is to leave the producer mapping absent"
+        "default is to leave the kernel without an entry"
     ),
 )
 @click.option(
@@ -102,13 +96,6 @@ def bundle_group() -> None:
     show_default=True,
     type=float,
     help="Fraction of seed-high/seed-low sampling at search init",
-)
-@click.option(
-    "--block-size",
-    default=256,
-    show_default=True,
-    type=int,
-    help="CUDA launch block size when PTX has no .reqntid",
 )
 @click.option(
     "--timing-trials",
@@ -149,8 +136,8 @@ def bundle_group() -> None:
     show_default=True,
     type=int,
     help=(
-        "Floor for each launch buffer in bytes. 0 derives the kernel's "
-        "footprint from --dump-dir, which avoids out-of-bounds launches"
+        "Floor for each launch buffer in bytes. The largest argument size in "
+        "the GpuKernelSpec header is used when it is larger"
     ),
 )
 @click.option(
@@ -160,7 +147,7 @@ def bundle_group() -> None:
     default=None,
     help=(
         "JSON of TMA descriptor layouts, keyed by kernel then parameter index. "
-        "Needed for kernels whose tensor map tiles are not in the XLA dump"
+        "Overrides the layouts in the GpuKernelSpec header"
     ),
 )
 @click.option(
@@ -169,18 +156,17 @@ def bundle_group() -> None:
     show_default=True,
     help=(
         "Jointly search legal CUtensorMap box/swizzle values with the PTXAS ACF "
-        "space (CompileIQ multi-config). Seed layouts still come from the dump "
-        "or --tensor-maps"
+        "space (CompileIQ multi-config). A winner must match the seed layout, "
+        "because XLA builds descriptors itself"
     ),
 )
 @click.pass_context
 def populate_command(
     ctx: click.Context,
-    bundle: Path,
-    kernel_name: str,
-    input_path: Path,
-    shapes: str,
+    db_path: Path,
+    inputs: tuple[Path, ...],
     dump_dir: Path | None,
+    kernel_names: tuple[str, ...],
     arch: str,
     cuda_version: str,
     replace: bool,
@@ -190,7 +176,6 @@ def populate_command(
     pool_size: int,
     normalize: bool,
     init_random_threshold: float,
-    block_size: int,
     timing_trials: int,
     task_timeout: float,
     num_workers: int,
@@ -199,13 +184,17 @@ def populate_command(
     tensor_map_path: Path | None,
     sweep_tensor_map_tiles: bool,
 ) -> None:
-    """Illustrate CompileIQ search and append producer-side ACF entries."""
+    """Search ACFs for dumped XLA kernels and write them to a CompileIqDb.
+
+    DB is written as binary protobuf, or as text format when it ends in
+    .txt, .textproto, or .pbtxt. XLA reads either through
+    --xla_gpu_compileiq_db_path.
+    """
     code = run_populate(
-        bundle=bundle,
-        kernel_name=kernel_name,
-        input_path=input_path,
-        shapes=shapes,
+        db_path=db_path,
+        inputs=inputs,
         dump_dir=dump_dir,
+        kernel_names=kernel_names,
         arch=arch,
         cuda_version=cuda_version,
         replace=replace,
@@ -215,7 +204,6 @@ def populate_command(
         pool_size=pool_size,
         normalize=normalize,
         init_with_true_random_threshold=init_random_threshold,
-        block_size=block_size,
         timing_trials=timing_trials,
         task_timeout=task_timeout,
         num_workers=num_workers,
@@ -228,7 +216,7 @@ def populate_command(
 
 
 @bundle_group.command("inspect")
-@click.argument("bundle", type=click.Path(path_type=Path))
+@click.argument("db_path", metavar="DB", type=click.Path(path_type=Path))
 @click.option(
     "--json",
     "as_json",
@@ -238,56 +226,26 @@ def populate_command(
 @click.pass_context
 def bundle_inspect_command(
     ctx: click.Context,
-    bundle: Path,
+    db_path: Path,
     as_json: bool,
 ) -> None:
-    """Summarize fingerprints and control files in an ACF Bundle."""
-    code = run_bundle_inspect(bundle=bundle, as_json=as_json)
+    """Summarize a CompileIqDb and report entries XLA could not use."""
+    code = run_bundle_inspect(db_path=db_path, as_json=as_json)
     ctx.exit(code)
 
 
 @bundle_group.command("evaluate")
-@click.argument("bundle", type=click.Path(path_type=Path))
+@click.argument("db_path", metavar="DB", type=click.Path(path_type=Path))
 @click.option(
     "--input",
-    "input_path",
+    "inputs",
+    multiple=True,
     required=True,
     type=click.Path(path_type=Path),
-    help="PTX used to select and re-measure bundled ACFs (must match populate input)",
+    help="Dumped PTX with an XLA header; its fingerprint selects the ACF. Repeatable",
 )
-@click.option(
-    "--kernel-name",
-    required=True,
-    help="Kernel to evaluate (filters metadata / fingerprint computation)",
-)
-@click.option(
-    "--shapes",
-    default=None,
-    help=(
-        "Comma-separated shapes to evaluate. If omitted, evaluate every "
-        "bundle entry with matching kernel metadata."
-    ),
-)
-@click.option(
-    "--fingerprint",
-    "fingerprints",
-    multiple=True,
-    help="Restrict evaluation to specific fingerprint(s)",
-)
-@click.option("--arch", default="sm_90a", show_default=True, help="Target GPU architecture")
-@click.option(
-    "--cuda-version",
-    default="13.3",
-    show_default=True,
-    help="CUDA version used for fingerprint recomputation",
-)
-@click.option(
-    "--block-size",
-    default=256,
-    show_default=True,
-    type=int,
-    help="CUDA launch block size when PTX has no .reqntid",
-)
+@click.option("--arch", default="sm_90a", show_default=True, help=_ARCH_HELP)
+@click.option("--cuda-version", default="13.5", show_default=True, help=_CUDA_VERSION_HELP)
 @click.option(
     "--timing-trials",
     default=10,
@@ -315,59 +273,43 @@ def bundle_inspect_command(
     help="Emit machine-readable JSON",
 )
 @click.option(
-    "--dump-dir",
-    type=click.Path(path_type=Path),
-    default=None,
-    help="XLA dump directory used to size launch buffers safely",
-)
-@click.option(
     "--min-arg-bytes",
     default=0,
     show_default=True,
     type=int,
-    help="Floor for each launch buffer in bytes (0 derives it from --dump-dir)",
+    help="Floor for each launch buffer in bytes",
 )
 @click.option(
     "--tensor-maps",
     "tensor_map_path",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
-    help="JSON of TMA descriptor layouts, keyed by kernel then parameter index",
+    help="JSON of TMA descriptor layouts that override the GpuKernelSpec header",
 )
 @click.pass_context
 def bundle_evaluate_command(
     ctx: click.Context,
-    bundle: Path,
-    input_path: Path,
-    kernel_name: str,
-    shapes: str | None,
-    fingerprints: tuple[str, ...],
+    db_path: Path,
+    inputs: tuple[Path, ...],
     arch: str,
     cuda_version: str,
-    block_size: int,
     timing_trials: int,
     rounds: int,
     mock: bool,
     as_json: bool,
-    dump_dir: Path | None,
     min_arg_bytes: int,
     tensor_map_path: Path | None,
 ) -> None:
-    """Select bundled ACFs and optionally compare synthetic launch timing."""
+    """Select ACFs the way XLA does and optionally compare synthetic timing."""
     code = run_bundle_evaluate(
-        bundle=bundle,
-        input_path=input_path,
-        kernel_name=kernel_name,
-        shapes=shapes,
-        fingerprints=fingerprints,
+        db_path=db_path,
+        inputs=inputs,
         arch=arch,
         cuda_version=cuda_version,
-        block_size=block_size,
         timing_trials=timing_trials,
         rounds=rounds,
         mock=mock,
         as_json=as_json,
-        dump_dir=dump_dir,
         min_arg_bytes=min_arg_bytes,
         tensor_map_path=tensor_map_path,
     )
@@ -376,15 +318,15 @@ def bundle_evaluate_command(
 
 @cli.group("xla")
 def xla_group() -> None:
-    """XLA dump helpers."""
+    """XLA artifact helpers."""
 
 
 @xla_group.command("inspect")
-@click.argument("dump_dir", type=click.Path(path_type=Path))
+@click.argument("path", type=click.Path(path_type=Path))
 @click.option(
     "--kernel-name",
     default=None,
-    help="Restrict output to one kernel function name",
+    help="Restrict output to one kernel (GpuKernelSpec name)",
 )
 @click.option(
     "--json",
@@ -395,13 +337,16 @@ def xla_group() -> None:
 @click.pass_context
 def xla_inspect_command(
     ctx: click.Context,
-    dump_dir: Path,
+    path: Path,
     kernel_name: str | None,
     as_json: bool,
 ) -> None:
-    """Inspect an XLA dump directory for kernels and shapes."""
+    """Show fingerprints and kernel specs from dumped PTX headers.
+
+    PATH is a dumped .ptx file or an XLA dump directory.
+    """
     code = run_xla_inspect(
-        dump_dir=dump_dir,
+        path=path,
         kernel_name=kernel_name,
         as_json=as_json,
     )

@@ -1,25 +1,21 @@
 """Decide which CUtensorMap layout backs each descriptor parameter.
 
 A descriptor's layout is chosen on the host, so it is absent from PTX. Two
-sources can supply it: an explicit layout file, or the XLA dump. The dump only
-records the tile of a fusion's *output*, so a descriptor the kernel stores
-through can be inferred while descriptors it loads operands through cannot.
-Anything left unresolved is reported rather than guessed, because a wrong box
-size makes a kernel move the wrong number of bytes into shared memory.
+sources can supply it: an explicit layout file, or the `tma_metadata` that XLA
+writes into the `// GpuKernelSpec:` header of dumped PTX. The header records
+the descriptor XLA builds at run time, including the swizzle mode, so it is
+authoritative. An explicit file still wins, so a layout can be overridden for
+experiments. Anything left unresolved is reported rather than guessed, because
+a wrong box size makes a kernel move the wrong number of bytes into shared
+memory.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 
 from xla_ciq.search.ptx_meta import PtxEntryMeta
-from xla_ciq.xla.tensor_map import (
-    TensorMapError,
-    TensorMapSpec,
-    find_fusion_layout,
-    from_hlo_shape,
-)
+from xla_ciq.xla.tensor_map import TensorMapSpec
 
 
 @dataclass(frozen=True)
@@ -52,56 +48,54 @@ class TensorMapPlan:
 def resolve_tensor_maps(
     *,
     meta: PtxEntryMeta,
-    ptx_path: Path | None = None,
-    dump_dir: Path | None = None,
+    header_specs: dict[int, TensorMapSpec] | None = None,
     overrides: dict[int, TensorMapSpec] | None = None,
+    header_errors: dict[int, str] | None = None,
 ) -> TensorMapPlan:
-    """Build the descriptor layouts for a kernel, or say which are missing."""
-    indices = meta.tensor_map_indices
-    if not indices:
-        return TensorMapPlan(specs={})
+    """Build the descriptor layouts for a kernel, or say which are missing.
 
+    `header_errors` names header descriptors that could not be converted; they
+    count as missing unless an override covers them.
+    """
+    header_specs = dict(header_specs or {})
     overrides = overrides or {}
-    specs: dict[int, TensorMapSpec] = {}
-    unresolved: list[int] = []
+    header_errors = header_errors or {}
+    indices = meta.tensor_map_indices
     notes: list[str] = []
 
-    layout = None
-    if dump_dir is not None and dump_dir.is_dir():
-        layout = find_fusion_layout(dump_dir, meta.kernel_name, ptx_path=ptx_path)
-        if layout is None:
-            notes.append("no fusion tile found in dump")
+    # XLA keys tma_metadata by kernel argument index, which is the PTX
+    # parameter index. A key on a parameter that is not a by-value descriptor
+    # means the header and PTX disagree, so do not launch with either.
+    stray = sorted((set(header_specs) | set(header_errors)) - set(indices))
+    for index in stray:
+        notes.append(
+            f"GpuKernelSpec has a TMA descriptor for argument {index}, "
+            "which is not a tensor map parameter in the PTX"
+        )
+    if not indices:
+        return TensorMapPlan(specs={}, unresolved=tuple(stray), notes=tuple(notes))
 
+    specs: dict[int, TensorMapSpec] = {}
+    unresolved: list[int] = list(stray)
     for index in indices:
         if index in overrides:
             specs[index] = overrides[index]
             continue
-
+        spec = header_specs.get(index)
+        if spec is None:
+            reason = header_errors.get(index, "has no layout in the GpuKernelSpec header")
+            notes.append(f"{meta.params[index].name}: {reason}")
+            unresolved.append(index)
+            continue
         param = meta.params[index]
-        if param.tensor_direction != "store":
-            notes.append(f"{param.name} loads an operand, whose tile the dump omits")
-            unresolved.append(index)
-            continue
-        if layout is None:
-            unresolved.append(index)
-            continue
-        if param.tensor_rank is not None and param.tensor_rank != len(layout.tile):
+        if param.tensor_rank is not None and param.tensor_rank != spec.rank:
             notes.append(
-                f"{param.name} is rank {param.tensor_rank} but the fusion tile is "
-                f"rank {len(layout.tile)}"
+                f"{param.name} is rank {param.tensor_rank} in PTX but rank "
+                f"{spec.rank} in the GpuKernelSpec header"
             )
             unresolved.append(index)
             continue
-        try:
-            specs[index] = from_hlo_shape(
-                shape_token=layout.shape_token,
-                tile=list(layout.tile),
-                minor_to_major=list(layout.minor_to_major),
-                source=layout.source,
-            )
-        except TensorMapError as exc:
-            notes.append(f"{param.name}: {exc}")
-            unresolved.append(index)
+        specs[index] = spec
 
     return TensorMapPlan(
         specs=specs, unresolved=tuple(unresolved), notes=tuple(dict.fromkeys(notes))

@@ -1,48 +1,83 @@
-"""Implement `xla-ciq xla inspect` for an XLA dump directory."""
+"""Implement `xla-ciq xla inspect`: list XLA kernel headers in dumped PTX."""
 
 from __future__ import annotations
 
 import json
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
-from xla_ciq.xla.dump import DumpInspectError, inspect_dump
+from xla_ciq.xla.ptx_header import PtxHeaderError, read_ptx_header
 
 
 def run_xla_inspect(
     *,
-    dump_dir: Path,
+    path: Path,
     kernel_name: str | None = None,
     as_json: bool = False,
 ) -> int:
-    try:
-        inspection = inspect_dump(dump_dir, kernel_name=kernel_name)
-    except DumpInspectError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+    if path.is_dir():
+        ptx_files = sorted(path.rglob("*.ptx"))
+    elif path.is_file():
+        ptx_files = [path]
+    else:
+        print(f"error: not a PTX file or directory: {path}", file=sys.stderr)
+        return 2
+
+    kernels: list[dict] = []
+    without_header: list[str] = []
+    errors: list[dict] = []
+    for ptx in ptx_files:
+        try:
+            header = read_ptx_header(ptx)
+        except PtxHeaderError as exc:
+            errors.append({"source": str(ptx), "error": str(exc)})
+            continue
+        if header is None:
+            without_header.append(str(ptx))
+            continue
+        if kernel_name is not None and header.kernel_name != kernel_name:
+            continue
+        kernels.append(header.as_dict())
+
+    if kernel_name is not None and not kernels:
+        print(f"error: no PTX header for kernel {kernel_name!r} under {path}", file=sys.stderr)
         return 2
 
     if as_json:
-        print(json.dumps(asdict(inspection), indent=2, sort_keys=True))
-        return 0
+        print(
+            json.dumps(
+                {
+                    "path": str(path),
+                    "kernels": kernels,
+                    "without_header": without_header,
+                    "errors": errors,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 1 if errors else 0
 
-    if not inspection.kernels:
-        print(f"no PTX kernels found under {dump_dir}")
-        return 0
-
-    for kernel in inspection.kernels:
-        print(f"kernel: {kernel.kernel_name}")
-        for ptx in kernel.ptx_files:
-            print(f"  ptx: {ptx}")
-        for seq in kernel.thunk_sequence_files:
-            print(f"  thunk_sequence: {seq}")
-        for meta in kernel.thunk_metadata_files:
-            print(f"  thunk_metadata: {meta}")
-        for ann in kernel.profile_annotations:
-            print(f"  profile_annotation: {ann}")
-        if kernel.shapes:
-            print(f"  shapes: {','.join(kernel.shapes)}")
-        for note in kernel.notes:
-            print(f"  note: {note}")
+    if not kernels:
+        print(f"no PTX files with a GpuKernelSpec header under {path}")
+    for kernel in kernels:
+        print(f"kernel: {kernel['kernel_name']}")
+        print(f"  ptx: {kernel['source']}")
+        print(f"  fingerprint: {kernel['escaped_fingerprint']}")
+        print(
+            f"  launch: grid={tuple(kernel['grid'])} block={tuple(kernel['block'])} "
+            f"shared_memory_bytes={kernel['shared_memory_bytes']}"
+        )
+        if kernel["cluster_dims"]:
+            print(f"  cluster_dims: {tuple(kernel['cluster_dims'])}")
+        for arg in kernel["arguments"]:
+            written = " written" if arg["written"] else ""
+            print(f"  arg[{arg['index']}]: {arg['shape']} nbytes={arg['nbytes']}{written}")
+        for index, spec in kernel["tensor_maps"].items():
+            print(f"  tensor_map[{index}]: {spec}")
         print()
-    return 0
+    for ptx in without_header:
+        print(f"no header: {ptx}")
+    for err in errors:
+        print(f"error: {err['source']}: {err['error']}", file=sys.stderr)
+    return 1 if errors else 0

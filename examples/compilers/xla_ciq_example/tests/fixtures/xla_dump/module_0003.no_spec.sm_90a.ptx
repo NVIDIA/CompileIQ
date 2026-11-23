@@ -1,0 +1,7 @@
+.visible .entry no_spec(
+    .param .u64 no_spec_param_0,
+    .param .u64 no_spec_param_1
+)
+{
+    ret;
+}

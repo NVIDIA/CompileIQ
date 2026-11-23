@@ -4,8 +4,8 @@ A kernel that moves tiles with `cp.async.bulk.tensor` takes its global buffer
 through a 128-byte `CUtensorMap` passed by value, not through a pointer. The
 descriptor is built on the host, so PTX alone does not say what tensor it
 describes: we need the element type, the global dimensions, and the tile (box)
-dimensions. This module holds that layout as plain data so it can be recovered
-from an XLA dump, authored by hand, and unit tested without a GPU.
+dimensions. This module holds that layout as plain data so it can be read from
+XLA's GpuKernelSpec header, authored by hand, and unit tested without a GPU.
 
 Dimension order follows the CUDA convention: index 0 is the innermost
 (contiguous) dimension, which is the reverse of how HLO prints a shape.
@@ -14,7 +14,6 @@ Dimension order follows the CUDA convention: index 0 is the innermost
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,16 +23,6 @@ from xla_ciq.search.shape_launch import parse_shape_token
 MAX_TENSOR_RANK = 5
 _TMA_ALIGN_BYTES = 16
 _VALID_SWIZZLE_BYTES = (0, 32, 64, 128)
-
-# e.g. `%input_transpose_fusion.1 = bf16[2,3,2,8,2048]{4,3,2,1,0} fusion(...`
-_INSTRUCTION_RE = re.compile(
-    r"^\s*%(?P<name>[\w$.]+)\s*=\s*"
-    r"(?P<shape>[a-z]\w*\[\d+(?:,\d+)*\])"
-    r"(?:\{(?P<layout>[\d,]*)\})?\s*"
-    r"(?P<rest>fusion\(.*)$"
-)
-_TILE_RE = re.compile(r"\"sizes\"\s*:\s*\[(?P<sizes>[^\]]*)\]")
-_QUOTED_INT_RE = re.compile(r"\d+")
 
 
 class TensorMapError(ValueError):
@@ -244,65 +233,3 @@ def load_tensor_map_file(path: Path) -> dict[str, dict[int, TensorMapSpec]]:
         result[kernel] = specs
     return result
 
-
-@dataclass(frozen=True)
-class HloFusionLayout:
-    """Output shape and tile recovered for a fusion instruction."""
-
-    shape_token: str
-    minor_to_major: tuple[int, ...]
-    tile: tuple[int, ...]
-    source: str
-
-
-def _kernel_name_pattern(kernel_name: str) -> re.Pattern[str]:
-    # XLA mangles `input_transpose_fusion.1` to `input_transpose_fusion_1`, so
-    # each underscore may stand for either character in the HLO name.
-    return re.compile("^" + re.escape(kernel_name).replace("_", "[_.]") + "$")
-
-
-def _hlo_candidates(dump_dir: Path, ptx_path: Path | None) -> list[Path]:
-    """HLO dumps to scan, preferring the module the PTX came from.
-
-    The same kernel name can appear in several dumped modules with different
-    shapes, so the module that produced this PTX wins.
-    """
-    paths = sorted(dump_dir.rglob("*after_optimizations.txt"))
-    if ptx_path is None:
-        return paths
-    match = re.match(r"(.+)\.\d+\.ptx$", ptx_path.name)
-    base = match.group(1) if match else ptx_path.stem
-    return sorted(paths, key=lambda p: (not p.name.startswith(base), p.name))
-
-
-def find_fusion_layout(
-    dump_dir: Path, kernel_name: str, *, ptx_path: Path | None = None
-) -> HloFusionLayout | None:
-    """Recover the output shape and tile of the fusion behind a kernel."""
-    pattern = _kernel_name_pattern(kernel_name)
-    for path in _hlo_candidates(dump_dir, ptx_path):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        for line in text.splitlines():
-            match = _INSTRUCTION_RE.match(line)
-            if not match or not pattern.match(match.group("name")):
-                continue
-            tile_match = _TILE_RE.search(match.group("rest"))
-            if not tile_match:
-                continue
-            tile = tuple(
-                int(x) for x in _QUOTED_INT_RE.findall(tile_match.group("sizes"))
-            )
-            layout = match.group("layout")
-            rank = len(parse_shape_token(match.group("shape")).dims)
-            minor_to_major = (
-                tuple(int(x) for x in layout.split(",") if x != "")
-                if layout
-                else tuple(reversed(range(rank)))
-            )
-            return HloFusionLayout(
-                shape_token=match.group("shape"),
-                minor_to_major=minor_to_major,
-                tile=tile,
-                source=f"{path.name}:{match.group('name')}",
-            )
-    return None

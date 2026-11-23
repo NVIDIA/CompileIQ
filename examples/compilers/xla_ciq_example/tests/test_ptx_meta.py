@@ -30,11 +30,13 @@ def test_inspect_ptx_entry_missing():
         inspect_ptx_entry(WRAPPED_XOR_PTX, "missing_kernel")
 
 
-def test_resolve_block_size_prefers_reqntid():
-    from xla_ciq.search.ptx_meta import resolve_block_size
+def test_header_block_must_match_reqntid():
+    from xla_ciq.search.ptx_meta import check_block_matches_reqntid
 
     meta = inspect_ptx_entry(WRAPPED_XOR_PTX, "wrapped_xor")
-    assert resolve_block_size(meta, 256) == 4
+    check_block_matches_reqntid(meta, meta.reqntid)
+    with pytest.raises(ValueError, match="reqntid"):
+        check_block_matches_reqntid(meta, (256, 1, 1))
 
 
 def test_pointer_params_are_not_tensor_maps():

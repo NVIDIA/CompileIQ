@@ -3,3 +3,5 @@
 *.cubin
 tmp_*/
 logs/
+/compileiq_db.pb
+/compileiq_db.textproto

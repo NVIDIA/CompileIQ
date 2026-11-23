@@ -1,51 +1,97 @@
-"""Populate an experimental ACF bundle through the CompileIQ adapter."""
+"""Populate an XLA CompileIqDb through the CompileIQ adapter."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-from xla_ciq.bundle import (
-    BundleError,
-    EntryMetadata,
-    append_acf,
-    load_bundle,
-    new_bundle,
+from xla_ciq.db import (
+    DbError,
+    content_sha256,
+    find_acf,
+    load_db,
+    major_minor,
+    new_db,
+    normalize_cuda_version,
     remove_acf,
-    save_bundle,
+    save_db,
+    upsert_acf,
+    validate_gpu_arch,
 )
-from xla_ciq.fingerprint import content_id, fingerprint
 from xla_ciq.search.factory import get_search_engine
 from xla_ciq.search.types import SearchError, SearchRequest, UnlaunchableShapeError
-from xla_ciq.shapes import ShapeParseError, is_all_shapes, parse_shapes
-from xla_ciq.xla.dump import DumpInspectError, inspect_dump
-
-SUPPORTED_SUFFIXES = {".ptx", ".mlir"}
+from xla_ciq.xla.ptx_header import (
+    PtxHeaderError,
+    PtxKernelHeader,
+    read_ptx_header,
+    require_ptx_header,
+)
 
 
 def _beats_baseline(baseline_ms: float | None, best_ms: float | None) -> bool:
     """True when re-measured tuned runtime is strictly faster than baseline."""
     if baseline_ms is None or best_ms is None:
-        return True  # no timing → keep ACF (e.g. --mock)
+        return True  # no timing -> keep ACF (e.g. --mock)
     return float(best_ms) < float(baseline_ms)
+
+
+def collect_kernels(
+    *,
+    inputs: tuple[Path, ...],
+    dump_dir: Path | None,
+    kernel_names: tuple[str, ...] = (),
+) -> list[tuple[Path, PtxKernelHeader]]:
+    """Return (ptx_path, header) pairs to tune, in a stable order.
+
+    Each explicit `--input` must carry an XLA header. Files found by scanning
+    `--dump-dir` are skipped when they have none, because XLA only writes the
+    header for kernels that have a GpuKernelSpec.
+    """
+    found: list[tuple[Path, PtxKernelHeader]] = []
+    for path in inputs:
+        if not path.is_file():
+            raise PtxHeaderError(f"input not found: {path}")
+        if path.suffix.lower() != ".ptx":
+            raise PtxHeaderError(f"unsupported input {path}; expected a dumped .ptx file")
+        found.append((path, require_ptx_header(path)))
+    if dump_dir is not None:
+        if not dump_dir.is_dir():
+            raise PtxHeaderError(f"dump directory not found: {dump_dir}")
+        for path in sorted(dump_dir.rglob("*.ptx")):
+            if any(path.resolve() == p.resolve() for p, _ in found):
+                continue
+            header = read_ptx_header(path)
+            if header is None:
+                print(f"note: no GpuKernelSpec header, skipped: {path}", file=sys.stderr)
+                continue
+            found.append((path, header))
+    if kernel_names:
+        wanted = set(kernel_names)
+        found = [(p, h) for p, h in found if h.kernel_name in wanted]
+        missing = wanted - {h.kernel_name for _, h in found}
+        if missing:
+            raise PtxHeaderError(
+                "no PTX header found for kernel(s): " + ", ".join(sorted(missing))
+            )
+    if not found:
+        raise PtxHeaderError("no PTX files with a GpuKernelSpec header to tune")
+    return found
 
 
 def run_populate(
     *,
-    bundle: Path,
-    kernel_name: str,
-    input_path: Path,
-    shapes: str,
+    db_path: Path,
+    inputs: tuple[Path, ...] = (),
     dump_dir: Path | None = None,
+    kernel_names: tuple[str, ...] = (),
     arch: str = "sm_90a",
-    cuda_version: str = "13.3",
+    cuda_version: str = "13.5",
     replace: bool = False,
     mock: bool = True,
     generations: int = 5,
     pool_size: int = 32,
     normalize: bool = False,
     init_with_true_random_threshold: float = 0.9,
-    block_size: int = 256,
     timing_trials: int = 10,
     task_timeout: float = 30.0,
     num_workers: int = 1,
@@ -56,32 +102,20 @@ def run_populate(
     sweep_tensor_map_tiles: bool = False,
 ) -> int:
     try:
-        parsed_shapes = _resolve_shapes(
-            shapes,
-            dump_dir=dump_dir,
-            kernel_name=kernel_name,
-        )
-    except (ShapeParseError, DumpInspectError) as exc:
+        gpu_arch = validate_gpu_arch(arch)
+        db_cuda_version = normalize_cuda_version(cuda_version)
+    except DbError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if not inputs and dump_dir is None:
+        print("error: pass --input <kernel.ptx> or --dump-dir <dir>", file=sys.stderr)
+        return 2
+    try:
+        kernels = collect_kernels(inputs=inputs, dump_dir=dump_dir, kernel_names=kernel_names)
+    except PtxHeaderError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    if not input_path.is_file():
-        print(f"error: input not found: {input_path}", file=sys.stderr)
-        return 2
-    if input_path.suffix.lower() not in SUPPORTED_SUFFIXES:
-        print(
-            f"error: unsupported input format {input_path.suffix!r}; "
-            f"expected one of {sorted(SUPPORTED_SUFFIXES)}",
-            file=sys.stderr,
-        )
-        return 2
-    if not mock and input_path.suffix.lower() != ".ptx":
-        print(
-            "error: real CompileIQ mode currently supports .ptx only; "
-            "pass --mock or provide PTX",
-            file=sys.stderr,
-        )
-        return 2
     if not mock:
         print(
             "warning: --real uses synthetic zero-filled launch inputs and does not "
@@ -89,49 +123,52 @@ def run_populate(
             file=sys.stderr,
         )
 
-    source_bytes = input_path.read_bytes()
     engine = get_search_engine(mock=mock)
 
     try:
-        message = load_bundle(bundle) if bundle.exists() else new_bundle()
-        results: list[tuple[str, str, str, str]] = []
+        message = load_db(db_path) if db_path.exists() else new_db()
+        results: list[tuple[str, PtxKernelHeader, str]] = []
+        seen: dict[str, Path] = {}
         mutated = False
 
-        for shape in parsed_shapes:
-            fp = fingerprint(
-                cuda_version=cuda_version,
-                arch=arch,
-                source_bytes=source_bytes,
-                kernel_name=kernel_name,
-                shape=shape,
-            )
-            existing_cid = message.fingerprint_to_control_file_id.get(fp)
-            if existing_cid is not None and not replace:
+        for ptx_path, header in kernels:
+            fp = header.fingerprint
+            if fp in seen:
                 print(
-                    f"ACF already exists for shape={shape}; search skipped. "
-                    f"Re-run with --replace to overwrite.",
+                    f"note: {ptx_path} has the same fingerprint as {seen[fp]}; "
+                    "searched once",
                     file=sys.stderr,
                 )
-                results.append(("preserved", shape, fp, existing_cid))
+                continue
+            seen[fp] = ptx_path
+
+            existing = find_acf(
+                message, fp, gpu_arch=gpu_arch, cuda_version=db_cuda_version
+            )
+            if existing is not None and not replace:
+                print(
+                    f"ACF already exists for kernel={header.kernel_name} "
+                    f"gpu_arch={gpu_arch} cuda_version={db_cuda_version}; search "
+                    "skipped. Re-run with --replace to overwrite.",
+                    file=sys.stderr,
+                )
+                results.append(("preserved", header, content_sha256(existing.content)))
                 continue
 
             request = SearchRequest(
-                kernel_name=kernel_name,
-                input_path=input_path,
-                source_bytes=source_bytes,
-                shape=shape,
-                arch=arch,
-                cuda_version=cuda_version,
+                input_path=ptx_path,
+                source_bytes=ptx_path.read_bytes(),
+                header=header,
+                arch=gpu_arch,
+                cuda_version=major_minor(db_cuda_version),
                 generations=generations,
                 pool_size=pool_size,
                 normalize=normalize,
                 init_with_true_random_threshold=init_with_true_random_threshold,
-                block_size=block_size,
                 timing_trials=timing_trials,
                 task_timeout=task_timeout,
                 num_workers=num_workers,
                 search_space_tag=search_space_tag,
-                dump_dir=dump_dir,
                 min_arg_bytes=min_arg_bytes,
                 tensor_map_path=tensor_map_path,
                 sweep_tensor_map_tiles=sweep_tensor_map_tiles,
@@ -139,25 +176,21 @@ def run_populate(
             try:
                 result = engine.run(request)
             except UnlaunchableShapeError as exc:
-                # Not a search failure: this shape cannot be timed safely, so
-                # leave it unmapped. Consumer fallback behavior is not demonstrated.
-                print(f"skipped_unlaunchable: shape={shape} {exc}", file=sys.stderr)
-                results.append(("skipped_unlaunchable", shape, fp, "-"))
+                # This kernel cannot be timed safely, so leave it out. XLA then
+                # compiles it without an ACF.
+                print(
+                    f"skipped_unlaunchable: kernel={header.kernel_name} {exc}",
+                    file=sys.stderr,
+                )
+                results.append(("skipped_unlaunchable", header, "-"))
                 continue
             except SearchError as exc:
                 print(f"error: {exc}", file=sys.stderr)
+                print("CompileIqDb not modified.", file=sys.stderr)
                 return 1
             for note in result.notes:
                 print(note, file=sys.stderr)
-            if result.baseline_ms is not None or result.score is not None:
-                print(
-                    f"timing: shape={shape} "
-                    f"baseline_ms={result.baseline_ms} "
-                    f"best_ms={result.score}",
-                    file=sys.stderr,
-                )
 
-            cid = content_id(result.acf_bytes)
             speedup = None
             if (
                 result.baseline_ms is not None
@@ -165,88 +198,52 @@ def run_populate(
                 and float(result.score) > 0
             ):
                 speedup = float(result.baseline_ms) / float(result.score)
-
-            if not keep_slower_acf and not _beats_baseline(
-                result.baseline_ms, result.score
-            ):
-                # Leave the producer mapping absent for this fingerprint. Any
-                # consumer fallback behavior is outside this example.
-                removed = remove_acf(message, fp)
+            if result.baseline_ms is not None or result.score is not None:
                 print(
-                    f"no_gain: shape={shape} baseline_ms={result.baseline_ms} "
-                    f"best_ms={result.score} speedup={speedup}; "
-                    "ACF not stored (mapping omitted). "
-                    "Pass --keep-slower-acf to force-store.",
+                    f"timing: kernel={header.kernel_name} "
+                    f"baseline_ms={result.baseline_ms} best_ms={result.score} "
+                    f"speedup={speedup}",
                     file=sys.stderr,
                 )
-                action = "removed_no_gain" if removed else "skipped_no_gain"
-                results.append((action, shape, fp, "-"))
-                if removed:
-                    mutated = True
+
+            if not keep_slower_acf and not _beats_baseline(result.baseline_ms, result.score):
+                removed = remove_acf(
+                    message, fingerprint=fp, gpu_arch=gpu_arch, cuda_version=db_cuda_version
+                )
+                print(
+                    f"no_gain: kernel={header.kernel_name} "
+                    f"baseline_ms={result.baseline_ms} best_ms={result.score}; "
+                    "ACF not stored. Pass --keep-slower-acf to force-store.",
+                    file=sys.stderr,
+                )
+                results.append(
+                    ("removed_no_gain" if removed else "skipped_no_gain", header, "-")
+                )
+                mutated = mutated or removed
                 continue
 
-            action = append_acf(
+            action = upsert_acf(
                 message,
                 fingerprint=fp,
-                acf_bytes=result.acf_bytes,
-                content_id=cid,
+                gpu_arch=gpu_arch,
+                cuda_version=db_cuda_version,
+                content=result.acf_bytes,
                 replace=replace,
-                metadata=EntryMetadata(
-                    kernel_name=kernel_name,
-                    shape=shape,
-                    arch=arch,
-                    cuda_version=cuda_version,
-                    baseline_ms=result.baseline_ms,
-                    best_ms=result.score,
-                    speedup=speedup,
-                ),
             )
-            results.append((action, shape, fp, cid))
+            results.append((action, header, content_sha256(result.acf_bytes)))
             mutated = True
 
-        if mutated:
-            save_bundle(bundle, message)
-        elif not bundle.exists():
-            save_bundle(bundle, message)
-    except BundleError as exc:
+        if mutated or not db_path.exists():
+            save_db(db_path, message)
+    except DbError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    for action, shape, fp, cid in results:
+    for action, header, sha in results:
         print(
-            f"{action}: shape={shape} fingerprint={fp} content_id={cid} "
-            f"mappings={len(message.fingerprint_to_control_file_id)} "
-            f"control_files={len(message.control_files)} path={bundle}"
+            f"{action}: kernel={header.kernel_name} "
+            f"fingerprint={header.escaped_fingerprint} gpu_arch={gpu_arch} "
+            f"cuda_version={db_cuda_version} content_sha256={sha} "
+            f"fingerprints={len(message.control_files)} path={db_path}"
         )
     return 0
-
-
-def _resolve_shapes(
-    shapes: str,
-    *,
-    dump_dir: Path | None,
-    kernel_name: str,
-) -> list[str]:
-    if is_all_shapes(shapes):
-        if dump_dir is None:
-            raise ShapeParseError(
-                "--dump-dir is required when --shapes all "
-                "(shapes are taken from the XLA dump for this kernel)"
-            )
-        inspection = inspect_dump(dump_dir, kernel_name=kernel_name)
-        if not inspection.kernels:
-            raise ShapeParseError(
-                f"no kernels found in XLA dump {dump_dir} for {kernel_name!r}"
-            )
-        resolved = list(inspection.kernels[0].shapes)
-        if not resolved:
-            raise ShapeParseError(
-                f"no shapes found in XLA dump {dump_dir} for kernel {kernel_name!r}"
-            )
-        print(
-            f"resolved --shapes all for kernel={kernel_name} from {dump_dir}: "
-            f"{','.join(resolved)}",
-            file=sys.stderr,
-        )
-        return resolved
-    return parse_shapes(shapes)
