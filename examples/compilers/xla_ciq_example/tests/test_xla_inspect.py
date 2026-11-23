@@ -4,7 +4,7 @@ import json
 
 from xla_ciq.cli import main
 
-from tests.conftest import DEMO_FINGERPRINT, DEMO_PTX, DUMP_DIR
+from tests.conftest import DEMO_ESCAPED, DEMO_FINGERPRINT, DEMO_PTX, DUMP_DIR
 
 
 def test_cli_xla_inspect_json(capsys):
@@ -28,7 +28,7 @@ def test_cli_xla_inspect_text_single_file(capsys):
     assert main(["xla", "inspect", str(DEMO_PTX)]) == 0
     out = capsys.readouterr().out
     assert "kernel: fusion_demo" in out
-    assert 'fingerprint: fusion_demo\\001\\"v1\\"' in out
+    assert f"fingerprint: {DEMO_ESCAPED}\n" in out
     assert "launch: grid=(4, 1, 1) block=(256, 1, 1) shared_memory_bytes=0" in out
 
 

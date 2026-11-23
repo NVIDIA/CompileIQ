@@ -5,7 +5,7 @@ import json
 from xla_ciq.cli import main
 from xla_ciq.db import content_sha256, new_db, save_db, upsert_acf
 
-from tests.conftest import DEMO_FINGERPRINT, DEMO_PTX, NO_HEADER_PTX, OTHER_PTX
+from tests.conftest import DEMO_ESCAPED, DEMO_FINGERPRINT, DEMO_PTX, NO_HEADER_PTX, OTHER_PTX
 
 ACF = b"MOCK-ACF-for-evaluate"
 
@@ -26,7 +26,7 @@ def test_bundle_evaluate_mock_selects_by_header_fingerprint(tmp_path, capsys):
     (entry,) = payload["entries"]
     assert entry["ok"] is True
     assert entry["kernel_name"] == "fusion_demo"
-    assert entry["fingerprint"] == 'fusion_demo\\001\\"v1\\"'
+    assert entry["fingerprint"] == DEMO_ESCAPED
     assert entry["cuda_version"] == "13.5.0"
     assert entry["content_sha256"] == content_sha256(ACF)
 

@@ -10,10 +10,12 @@ from xla_ciq.db import find_acf, load_db
 from xla_ciq.search.types import SearchResult
 
 from tests.conftest import (
+    DEMO_ESCAPED,
     DEMO_FINGERPRINT,
     DEMO_PTX,
     DUMP_DIR,
     NO_HEADER_PTX,
+    OTHER_FINGERPRINT,
     OTHER_PTX,
     populate_argv,
 )
@@ -30,7 +32,8 @@ def test_populate_writes_compileiq_db_keyed_by_unescaped_fingerprint(tmp_path, c
     assert "MOCK:" in captured.err
     assert "added: kernel=fusion_demo" in captured.out
     # Printed escaped so a terminal shows the same text as the PTX comment.
-    assert 'fingerprint=fusion_demo\\001\\"v1\\"' in captured.out
+    assert f"fingerprint={DEMO_ESCAPED} " in captured.out
+    assert "\n  tmp_0" not in captured.out
 
     loaded = load_db(db)
     assert loaded.format_version == 0
@@ -67,7 +70,7 @@ def test_populate_text_format_when_suffix_says_so(tmp_path):
     db = tmp_path / "compileiq.textproto"
     assert _populate(db) == 0
     text = db.read_text()
-    assert 'key: "fusion_demo\\001\\"v1\\""' in text
+    assert 'key: "(0x16,1x16wm)fused_concatenate {\\n' in text
     assert 'cuda_version: "13.5.0"' in text
     assert find_acf(load_db(db), DEMO_FINGERPRINT, gpu_arch="sm_90a", cuda_version="13.5")
 
@@ -114,14 +117,14 @@ def test_populate_from_dump_dir_skips_ptx_without_header(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "no GpuKernelSpec header, skipped" in captured.err
     assert "module_0003.no_spec" in captured.err
-    assert sorted(load_db(db).control_files) == [DEMO_FINGERPRINT, "fusion_other"]
+    assert sorted(load_db(db).control_files) == sorted([DEMO_FINGERPRINT, OTHER_FINGERPRINT])
 
 
 def test_populate_kernel_name_filter(tmp_path, capsys):
     db = tmp_path / "db.pb"
     argv = populate_argv(str(db), "--dump-dir", str(DUMP_DIR), "--kernel-name", "fusion_other")
     assert main(argv) == 0
-    assert list(load_db(db).control_files) == ["fusion_other"]
+    assert list(load_db(db).control_files) == [OTHER_FINGERPRINT]
 
     argv = populate_argv(str(db), "--dump-dir", str(DUMP_DIR), "--kernel-name", "nope")
     assert main(argv) == 2

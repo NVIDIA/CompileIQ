@@ -2,7 +2,11 @@
 
 PTX fixtures under tests/fixtures are synthetic. Their headers follow the
 format XLA writes since openxla/xla#53032, but they were written by hand, not
-dumped from an XLA build.
+dumped from an XLA build. The fingerprints imitate the two shapes XLA builds
+(xla/codegen/emitters/computation_fingerprint.cc and the Triton custom-call
+path in xla/service/gpu/thunk_emitter.cc): an argument fingerprint in
+parentheses followed by either multi-line fused HLO text or a JSON backend
+config, so the escaped header line carries `\\n` and `\\"`.
 """
 
 from __future__ import annotations
@@ -14,8 +18,27 @@ DUMP_DIR = FIXTURES / "xla_dump"
 DEMO_PTX = DUMP_DIR / "module_0001.fusion_demo.sm_90a.ptx"
 OTHER_PTX = DUMP_DIR / "module_0002.fusion_other.sm_90a.ptx"
 NO_HEADER_PTX = FIXTURES / "sample.ptx"
-# Unescaped form of the fixture's `// Fingerprint: fusion_demo\001\"v1\"`.
-DEMO_FINGERPRINT = 'fusion_demo\x01"v1"'
+# DEMO_PTX: fused-computation style key (multi-line HLO text).
+DEMO_FINGERPRINT = (
+    "(0x16,1x16wm)fused_concatenate {\n"
+    "  tmp_0 = f32[1024]{0} parameter(0)\n"
+    "  tmp_1 = f32[2048]{0} concatenate(tmp_0, tmp_0), dimensions={0}\n"
+    "  ROOT tmp_2 = f32[2048]{0} negate(tmp_1)\n"
+    "}"
+)
+# The same key as it appears on the `// Fingerprint:` line.
+DEMO_ESCAPED = (
+    "(0x16,1x16wm)fused_concatenate {\\n"
+    "  tmp_0 = f32[1024]{0} parameter(0)\\n"
+    "  tmp_1 = f32[2048]{0} concatenate(tmp_0, tmp_0), dimensions={0}\\n"
+    "  ROOT tmp_2 = f32[2048]{0} negate(tmp_1)\\n"
+    "}"
+)
+# OTHER_PTX: Triton custom-call style key (JSON backend config).
+OTHER_FINGERPRINT = (
+    '(0x16,1x16wm){"name":"fusion_other","grid_x":4,"grid_y":1,"grid_z":1,'
+    '"num_stages":3,"num_warps":8}'
+)
 
 
 def demo_spec(name: str = "fusion_demo", extra: str = "") -> str:

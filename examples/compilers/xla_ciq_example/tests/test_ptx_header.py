@@ -16,6 +16,7 @@ from xla_ciq.xla.ptx_header import (
 from xla_ciq.xla.tensor_map import TensorMapError
 
 from tests.conftest import (
+    DEMO_ESCAPED,
     DEMO_FINGERPRINT,
     DEMO_PTX,
     NO_HEADER_PTX,
@@ -91,7 +92,8 @@ def test_fixture_header_is_unescaped_and_parsed():
     header = read_ptx_header(DEMO_PTX)
     assert header is not None
     assert header.fingerprint == DEMO_FINGERPRINT
-    assert header.escaped_fingerprint == 'fusion_demo\\001\\"v1\\"'
+    assert header.escaped_fingerprint == DEMO_ESCAPED
+    assert header.fingerprint.count("\n") == 4
     assert header.kernel_name == "fusion_demo"
     launch = header.launch
     assert launch.grid == (4, 1, 1)
