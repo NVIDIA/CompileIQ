@@ -174,6 +174,72 @@ def test_atomic_save_leaves_no_temp_file(tmp_path):
     assert [p.name for p in path.parent.iterdir()] == ["db.pb"]
 
 
+def test_concurrent_saves_use_distinct_temp_files(tmp_path, monkeypatch):
+    import os
+
+    path = tmp_path / "db.pb"
+    sources: list[Path] = []
+    real_replace = os.replace
+
+    def recording_replace(src, dst):
+        sources.append(Path(src))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", recording_replace)
+    save_db(path, new_db())
+    save_db(path, new_db())
+    assert len(set(sources)) == 2
+    assert all(src.parent == tmp_path for src in sources)
+    assert all(src.name != path.name + ".tmp" for src in sources)
+
+
+def test_failed_save_removes_its_temp_file_and_keeps_the_old_db(tmp_path, monkeypatch):
+    import os
+
+    path = tmp_path / "db.pb"
+    db = new_db()
+    upsert_acf(db, fingerprint=FP, gpu_arch="sm_90a", cuda_version="13.5", content=b"old")
+    save_db(path, db)
+    before = path.read_bytes()
+
+    def failing_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with pytest.raises(OSError, match="disk full"):
+        save_db(path, new_db())
+    assert [p.name for p in tmp_path.iterdir()] == ["db.pb"]
+    assert path.read_bytes() == before
+
+
+def test_save_keeps_the_existing_file_mode(tmp_path):
+    path = tmp_path / "db.pb"
+    save_db(path, new_db())
+    path.chmod(0o640)
+    save_db(path, new_db())
+    assert path.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("stored", ["013.05.0", "13.05.0", "13.5.00", "13.5", "13.5.0 "])
+def test_inspect_rejects_noncanonical_stored_cuda_version(stored):
+    db = new_db()
+    acf = db.control_files[FP].files.add()
+    acf.content = b"x"
+    acf.gpu_arch = "sm_90a"
+    acf.cuda_version = stored
+    problems = db_problems(db)
+    assert any("never matches" in p and repr(stored) in p for p in problems)
+    with pytest.raises(DbError, match="refusing to write"):
+        encode_db(db)
+
+
+def test_inspect_accepts_canonical_stored_cuda_version():
+    db = new_db()
+    upsert_acf(db, fingerprint=FP, gpu_arch="sm_90a", cuda_version="13.5", content=b"x")
+    assert db.control_files[FP].files[0].cuda_version == "13.5.0"
+    assert db_problems(db) == []
+
+
 def test_vendored_schema_matches_upstream_field_numbers():
     # Guards against accidental edits to the vendored copy.
     text = SCHEMA.read_text()

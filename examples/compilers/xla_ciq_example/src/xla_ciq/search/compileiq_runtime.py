@@ -32,7 +32,7 @@ from xla_ciq.search.types import (
     SearchResult,
     UnlaunchableShapeError,
 )
-from xla_ciq.xla.ptx_header import HEADER_SOURCE
+from xla_ciq.xla.ptx_header import HEADER_SOURCE, PtxKernelHeader
 from xla_ciq.xla.tensor_map import (
     TensorMapError,
     TensorMapSpec,
@@ -126,6 +126,9 @@ class CompileIqRuntimeEngine:
         plan = prepared.plan
         if not plan.is_complete:
             raise UnlaunchableShapeError(plan.describe_gap(meta))
+        # Fail before searching: an override that changes a header descriptor
+        # can never produce a result the database may hold.
+        _require_header_layouts(header, plan.specs)
         footprint_nbytes = prepared.footprint_nbytes
         footprint_token = prepared.footprint_token
 
@@ -301,6 +304,9 @@ class CompileIqRuntimeEngine:
                 winning_maps=winning_maps,
                 sweep_indices=sweep_indices,
             )
+        # The result is stored in a CompileIqDb, so the layout it was measured
+        # with must be the one XLA builds, with or without tile sweeping.
+        _require_header_layouts(header, winning_maps)
 
         # Re-measure the winner alone. Search scores are noisy under multi-worker
         # GPU contention and short kernels, so do not trust score_1 as the reported
@@ -392,11 +398,69 @@ def _require_seed_equivalent_winner(
         )
 
 
+def _same_layout(a: TensorMapSpec, b: TensorMapSpec) -> bool:
+    return (
+        a.element_size == b.element_size
+        and a.dims == b.dims
+        and a.box == b.box
+        and a.effective_element_strides == b.effective_element_strides
+        and a.swizzle_bytes == b.swizzle_bytes
+    )
+
+
+def _require_header_layouts(
+    header: PtxKernelHeader, measured_maps: dict[int, TensorMapSpec]
+) -> None:
+    """Reject a database-bound search whose TMA layouts differ from XLA's.
+
+    XLA builds each descriptor from the header's `tma_metadata`, and a
+    CompileIqDb carries only ACF bytes. An ACF measured with a `--tensor-maps`
+    override that changes a header descriptor would be applied to a launch it
+    was never measured with. Overrides for parameters the header does not
+    describe are allowed; to time other layouts without writing a database,
+    use `bundle evaluate --tensor-maps`.
+    """
+    differences: list[str] = []
+    for index, expected in sorted(header.tensor_map_results().items()):
+        measured = measured_maps.get(index)
+        if isinstance(expected, TensorMapError):
+            if measured is not None:
+                differences.append(
+                    f"param[{index}] header descriptor is not supported here "
+                    f"({expected}), so no override can reproduce it"
+                )
+            continue
+        if measured is None or not _same_layout(expected, measured):
+            differences.append(
+                f"param[{index}] header={_layout_settings(expected)} "
+                f"measured={_layout_settings(measured)}"
+            )
+    if differences:
+        raise SearchError(
+            "TMA layout differs from the descriptor XLA builds from the "
+            "GpuKernelSpec header, so the ACF cannot be stored in a CompileIqDb: "
+            + "; ".join(differences)
+            + ". Remove the --tensor-maps entry for this kernel, or use "
+            "`bundle evaluate --tensor-maps` to time the override without "
+            "writing a database"
+        )
+
+
 def _start_tuner(tuner, request: SearchRequest):
     """Start CompileIQ directly with its per-objective timeout."""
     return tuner.start(
         num_workers=request.num_workers,
         task_timeout=request.task_timeout,
+    )
+
+
+def _layout_settings(spec: TensorMapSpec | None) -> str:
+    if spec is None:
+        return "<missing>"
+    return (
+        f"dims={spec.dims},box={spec.box},"
+        f"element_strides={spec.effective_element_strides},"
+        f"element_size={spec.element_size},swizzle={spec.swizzle_bytes}B"
     )
 
 

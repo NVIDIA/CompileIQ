@@ -17,7 +17,9 @@ select.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import tempfile
 from pathlib import Path
 
 from google.protobuf import text_format
@@ -32,7 +34,6 @@ AdvancedControlFile = compileiq_db_pb2.AdvancedControlFile
 AdvancedControlFiles = compileiq_db_pb2.AdvancedControlFiles
 
 _CUDA_VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
-_STORED_CUDA_VERSION_RE = re.compile(r"^\d+\.\d+\.0$")
 _GPU_ARCH_RE = re.compile(r"^sm_\d+[af]?$")
 
 
@@ -58,6 +59,18 @@ def normalize_cuda_version(value: str) -> str:
             "major.minor"
         )
     return f"{int(major)}.{int(minor)}.0"
+
+
+def _is_canonical_cuda_version(value: str) -> bool:
+    """True when a stored value is exactly what XLA builds, e.g. `13.5.0`.
+
+    XLA compares strings, so `013.05.0` or `13.5.0 ` never match even though
+    they name the same release.
+    """
+    try:
+        return normalize_cuda_version(value) == value
+    except DbError:
+        return False
 
 
 def major_minor(cuda_version: str) -> str:
@@ -137,9 +150,34 @@ def save_db(path: Path, db: CompileIqDb, *, text: bool | None = None) -> None:
     """Write atomically; text format when the suffix is .txt/.textproto/.pbtxt."""
     payload = encode_db(db, text=is_text_path(path) if text is None else text)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(payload)
-    tmp.replace(path)
+    mode = _file_mode(path)
+    # A unique name per save, so concurrent saves never share a temp file.
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _file_mode(path: Path) -> int:
+    """Keep an existing file's mode; otherwise use the default for new files.
+
+    mkstemp creates its file as 0600, which would make a new database
+    unreadable to other users that a plain write would have allowed.
+    """
+    try:
+        return path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
 
 
 def find_acf(
@@ -223,10 +261,10 @@ def db_problems(db: CompileIqDb) -> list[str]:
             where = f"{label} files[{i}]"
             if not acf.content:
                 problems.append(f"{where} has empty content")
-            if not _STORED_CUDA_VERSION_RE.match(acf.cuda_version):
+            if not _is_canonical_cuda_version(acf.cuda_version):
                 problems.append(
-                    f"{where} cuda_version {acf.cuda_version!r} is not X.Y.0, "
-                    "so XLA never matches it"
+                    f"{where} cuda_version {acf.cuda_version!r} is not X.Y.0 as "
+                    "XLA writes it (for example '13.5.0'), so XLA never matches it"
                 )
             if not _GPU_ARCH_RE.match(acf.gpu_arch):
                 problems.append(f"{where} gpu_arch {acf.gpu_arch!r} is not a ptxas target name")

@@ -32,7 +32,8 @@ class SearchRequest:
     # Floor for per-argument launch buffers; the header's largest argument
     # size is used when it is larger.
     min_arg_bytes: int = 0
-    # Optional JSON of TMA descriptor layouts that override the header.
+    # Optional JSON of TMA descriptor layouts for parameters the header does
+    # not describe; a layout that differs from the header's is refused.
     tensor_map_path: Path | None = None
     # Jointly search legal CUtensorMap box/swizzle values with the PTXAS ACF space.
     sweep_tensor_map_tiles: bool = False

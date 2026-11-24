@@ -146,8 +146,10 @@ def bundle_group() -> None:
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     default=None,
     help=(
-        "JSON of TMA descriptor layouts, keyed by kernel then parameter index. "
-        "Overrides the layouts in the GpuKernelSpec header"
+        "JSON of TMA descriptor layouts, keyed by kernel then parameter index, "
+        "for parameters the GpuKernelSpec header does not describe. A layout "
+        "that differs from the header's is refused, because XLA builds the "
+        "header's descriptor"
     ),
 )
 @click.option(

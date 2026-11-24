@@ -94,8 +94,8 @@ For each kernel, the example:
 3. sizes zero-filled pointer buffers from the largest argument in the header
    (raised by `--min-arg-bytes`), with extra headroom found by an
    out-of-process probe;
-4. seeds TMA descriptors from the header's `tma_metadata`, unless
-   `--tensor-maps` overrides them;
+4. seeds TMA descriptors from the header's `tma_metadata`, and refuses to
+   store a result measured with any other layout for those descriptors;
 5. searches PTXAS controls through CompileIQ with the search space for
    `--cuda-version`'s major.minor, and re-measures the winner; and
 6. stores the ACF under the fingerprint with `gpu_arch` from `--arch` and
@@ -125,10 +125,15 @@ patch.
 
 The header records the descriptors XLA builds at run time (element size,
 global dimensions and strides, box, element strides, swizzle), so TMA kernels
-usually need nothing extra. `--tensor-maps <file.json>` overrides a layout
-per kernel and parameter index. Header descriptors with interleaving or
-non-dense strides are not supported by the synthetic launcher and must be
-overridden or the kernel is skipped.
+usually need nothing extra. `--tensor-maps <file.json>` supplies a layout
+per kernel and parameter index. In `bundle populate` it may only fill in
+parameters the header does not describe, or repeat the header's layout: an
+ACF measured with a different descriptor would be applied by XLA to a launch
+it was never timed with, so populate stops with an error instead. To time a
+different layout, pass `--tensor-maps` to `bundle evaluate`, which never
+writes the database. Header descriptors with interleaving or non-dense
+strides are not supported by the synthetic launcher, so populate skips those
+kernels.
 
 Tile sweeping (`--sweep-tensor-map-tiles`) searches legal box and swizzle
 settings jointly with PTXAS controls. XLA builds descriptors itself and the

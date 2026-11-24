@@ -185,11 +185,15 @@ version.
 search deadline.
 
 Tensor Memory Accelerator (TMA) descriptor layouts come from the header's
-`tma_metadata`, which records the descriptors XLA builds. `--tensor-maps`
-can override them. Tile sweeping (`--sweep-tensor-map-tiles`) is retained as
-an experiment, but XLA builds TMA descriptors itself and a `CompileIqDb`
-carries only ACF bytes, so a winner whose box or swizzle differs from the seed
-is rejected before the database is written.
+`tma_metadata`, which records the descriptors XLA builds. XLA builds TMA
+descriptors itself and a `CompileIqDb` carries only ACF bytes, so `bundle
+populate` refuses a search whose measured layout differs from the header's.
+`--tensor-maps` can supply layouts for parameters the header does not
+describe; to time a different layout for a header descriptor, use it with
+`bundle evaluate`, which does not write the database. Tile sweeping
+(`--sweep-tensor-map-tiles`) is retained as an experiment under the same rule:
+a winner whose box or swizzle differs from the seed is rejected before the
+database is written.
 
 Review all command options with:
 
