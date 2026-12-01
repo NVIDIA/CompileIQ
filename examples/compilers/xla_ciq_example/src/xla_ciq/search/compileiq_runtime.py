@@ -9,7 +9,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from xla_ciq.search.cuda_runtime import CudaError
+from xla_ciq.search.cuda_runtime import CudaError, tensor_map_data_type
 from xla_ciq.search.ptxas_launch import (
     measure_kernel_ms,
     ptxas_available,
@@ -110,7 +110,11 @@ class CompileIqRuntimeEngine:
         search_space_tag = request.search_space_tag or DEFAULT_SEARCH_SPACE_TAG
         ptx_path = str(request.input_path.resolve())
         header = request.header
-        overrides = _load_tensor_map_overrides(request)
+        # XLA builds the descriptor for every parameter the header describes,
+        # so those are launched from the header; overrides only fill gaps.
+        overrides = _overrides_for_undescribed_params(
+            header, _load_tensor_map_overrides(request)
+        )
         try:
             prepared = prepare_launch(
                 header=header,
@@ -399,26 +403,79 @@ def _require_seed_equivalent_winner(
 
 
 def _same_layout(a: TensorMapSpec, b: TensorMapSpec) -> bool:
+    """True when both layouts encode the same CUtensorMap.
+
+    The data type counts: f16 and bf16 have the same size but encode
+    different descriptors, and XLA encodes neither (it uses UINT16).
+    """
+    return (
+        tensor_map_data_type(a.dtype) == tensor_map_data_type(b.dtype)
+        and _same_geometry(a, b)
+        and a.swizzle_bytes == b.swizzle_bytes
+    )
+
+
+def _same_geometry(a: TensorMapSpec, b: TensorMapSpec) -> bool:
+    """True when both layouts describe the same tensor and tile.
+
+    The dtype spelling is not compared beyond its size, since XLA encodes the
+    descriptor from the element size alone.
+    """
     return (
         a.element_size == b.element_size
         and a.dims == b.dims
         and a.box == b.box
         and a.effective_element_strides == b.effective_element_strides
-        and a.swizzle_bytes == b.swizzle_bytes
     )
+
+
+def _overrides_for_undescribed_params(
+    header: PtxKernelHeader, overrides: dict[int, TensorMapSpec]
+) -> dict[int, TensorMapSpec]:
+    """Check `--tensor-maps` entries against the header; keep the ones it lacks.
+
+    An entry for a parameter the header describes must name the same tensor
+    and tile (any dtype of the same element size; a swizzle, if given, must
+    match). It is then dropped, so the launch uses the header's descriptor,
+    which is the one XLA builds. Any other difference is refused, because the
+    resulting ACF would be stored for a launch it was never timed with.
+    """
+    results = header.tensor_map_results()
+    kept: dict[int, TensorMapSpec] = {}
+    differences: list[str] = []
+    for index, override in sorted(overrides.items()):
+        expected = results.get(index)
+        if expected is None:
+            kept[index] = override
+        elif isinstance(expected, TensorMapError):
+            differences.append(
+                f"param[{index}] header descriptor is not supported here "
+                f"({expected}), so no override can reproduce it"
+            )
+        elif not _same_geometry(expected, override) or (
+            override.swizzle_bytes is not None
+            and override.swizzle_bytes != expected.swizzle_bytes
+        ):
+            differences.append(
+                f"param[{index}] header={_layout_settings(expected)} "
+                f"override={_layout_settings(override)}"
+            )
+    if differences:
+        _raise_header_layout_error(differences)
+    return kept
 
 
 def _require_header_layouts(
     header: PtxKernelHeader, measured_maps: dict[int, TensorMapSpec]
 ) -> None:
-    """Reject a database-bound search whose TMA layouts differ from XLA's.
+    """Reject a database-bound search not measured with XLA's exact descriptors.
 
     XLA builds each descriptor from the header's `tma_metadata`, and a
-    CompileIqDb carries only ACF bytes. An ACF measured with a `--tensor-maps`
-    override that changes a header descriptor would be applied to a launch it
-    was never measured with. Overrides for parameters the header does not
-    describe are allowed; to time other layouts without writing a database,
-    use `bundle evaluate --tensor-maps`.
+    CompileIqDb carries only ACF bytes, so every header-described layout that
+    is launched (before the search) and won (after it) must encode the same
+    CUtensorMap. `_overrides_for_undescribed_params` already routes overrides
+    for those parameters to the header; this is the backstop. To time other
+    layouts without writing a database, use `bundle evaluate --tensor-maps`.
     """
     differences: list[str] = []
     for index, expected in sorted(header.tensor_map_results().items()):
@@ -436,14 +493,18 @@ def _require_header_layouts(
                 f"measured={_layout_settings(measured)}"
             )
     if differences:
-        raise SearchError(
-            "TMA layout differs from the descriptor XLA builds from the "
-            "GpuKernelSpec header, so the ACF cannot be stored in a CompileIqDb: "
-            + "; ".join(differences)
-            + ". Remove the --tensor-maps entry for this kernel, or use "
-            "`bundle evaluate --tensor-maps` to time the override without "
-            "writing a database"
-        )
+        _raise_header_layout_error(differences)
+
+
+def _raise_header_layout_error(differences: list[str]) -> None:
+    raise SearchError(
+        "TMA layout differs from the descriptor XLA builds from the "
+        "GpuKernelSpec header, so the ACF cannot be stored in a CompileIqDb: "
+        + "; ".join(differences)
+        + ". Remove the --tensor-maps entry for this kernel, or use "
+        "`bundle evaluate --tensor-maps` to time the override without "
+        "writing a database"
+    )
 
 
 def _start_tuner(tuner, request: SearchRequest):
@@ -460,7 +521,8 @@ def _layout_settings(spec: TensorMapSpec | None) -> str:
     return (
         f"dims={spec.dims},box={spec.box},"
         f"element_strides={spec.effective_element_strides},"
-        f"element_size={spec.element_size},swizzle={spec.swizzle_bytes}B"
+        f"element_size={spec.element_size},swizzle={spec.swizzle_bytes}B,"
+        f"data_type={tensor_map_data_type(spec.dtype)}"
     )
 
 

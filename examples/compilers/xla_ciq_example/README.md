@@ -7,27 +7,42 @@ CompileIQ to search ACFs for kernels taken from an XLA dump.
 
 It illustrates one way an integration might read XLA artifacts, invoke
 CompileIQ, and write XLA's database format. It is not a supported XLA
-integration, and the XLA side of the format is owned by XLA.
+integration, and the XLA side of the format is owned by XLA. It has been
+unit-tested against synthetic PTX fixtures only; it has not been run end to
+end against an XLA build with CUDA 13.5 on a GPU, and it carries no
+compatibility promise or roadmap commitment.
 
 ## How it fits with XLA
 
 XLA's CompileIQ support (openxla/xla commit `4eb573d`) loads a `CompileIqDb`
-when it compiles PTX with libnvptxcompiler. For each kernel it looks up the
-kernel fingerprint and applies the first ACF whose `gpu_arch` and
-`cuda_version` match, passing `--apply-controls=<tmpfile>` to the compiler.
+when it compiles PTX with libnvptxcompiler. XLA reads the database as text or
+binary protobuf and requires `format_version == 0`. For each kernel it looks
+up the kernel fingerprint and applies the first ACF whose `gpu_arch` equals
+`GetPtxAsTargetName()` (for example `sm_90a`) and whose `cuda_version`
+matches the loaded libnvptxcompiler, passing `--apply-controls=<tmpfile>` to
+the compiler. Kernels without a matching entry compile without an ACF.
 
 Since openxla/xla#53032, XLA also writes a two-line header at the top of each
 dumped PTX file whose kernel has a `GpuKernelSpec`:
 
 ```text
-// Fingerprint: <C-escaped kernel fingerprint>
+// Fingerprint: <absl::CEscape(kernel_fingerprint)>
 // GpuKernelSpec: <GpuKernelSpecProto in single-line text format>
+<ptx>
 ```
 
 This example reads that header instead of parsing other dump files. The
 fingerprint, unescaped, becomes the database key. The spec supplies the kernel
 name, launch dimensions, dynamic shared memory, argument shapes, and TMA
 descriptor layouts used for synthetic timing.
+
+| Concern | Owner |
+| --- | --- |
+| Search algorithms and compiler search-space primitives | Parent CompileIQ package |
+| Kernel fingerprint and the PTX header format | XLA (openxla/xla#53032) |
+| `CompileIqDb` schema, lookup, and applying an ACF | XLA (openxla/xla commit `4eb573d`) |
+| Reading the header, synthetic timing, writing the database | This example |
+| Correctness of tuned kernels | Not checked by this example |
 
 ## Scope and boundaries
 
@@ -47,8 +62,7 @@ the file it reads and writes is now XLA's `CompileIqDb`.
 
 `xla_ciq.search.compileiq_runtime` implements the example's search interface
 through the parent CompileIQ checkout. CompileIQ supplies search primitives; it
-does not define XLA's file format or consumer behavior. See
-[`workflow.md`](workflow.md) for the producer flow and failure behavior.
+does not define XLA's file format or consumer behavior.
 
 ### Changes from the earlier bundle format
 
@@ -80,7 +94,8 @@ To produce a database XLA will apply, you also need:
   PTX header from openxla/xla#53032);
 - libnvptxcompiler from CUDA 13.5 or newer. With an older library, XLA
   reports that it does not support ACFs when a database is configured; and
-- XLA flags that select libnvptxcompiler rather than nvJitLink.
+- XLA flags that select libnvptxcompiler rather than nvJitLink (see
+  [step 3](#3-run-xla-with-the-database)).
 
 The deterministic mock path does not require CompileIQ, CUDA, or a GPU.
 
@@ -102,6 +117,7 @@ layout is run in place; there is no wheel or installed `xla-ciq` executable.
 ## Quick start with the mock adapter
 
 Mock mode is the default. Passing `--mock` below makes that choice explicit.
+It exercises header parsing and database writing without CompileIQ or a GPU.
 The fixtures under `tests/fixtures` are synthetic PTX files with hand-written
 headers.
 
@@ -122,18 +138,76 @@ python -m xla_ciq.cli bundle evaluate ./compileiq_db.pb \
   --json
 ```
 
-A database path ending in `.txt`, `.textproto`, or `.pbtxt` is written as
-protobuf text format; any other path is written as binary. XLA reads either.
+The format follows the database path's suffix. The examples use `.pb`, which
+is written as binary protobuf; a path ending in `.txt`, `.textproto`, or
+`.pbtxt` is written as protobuf text format instead, which is easier to read
+and diff. Any other suffix is written as binary. XLA reads either format.
 
 ## Producing a database for XLA
 
-1. Dump PTX from an XLA build at or after `4eb573d`, for example with
-   `--xla_dump_to=<dump-dir>`. Check that the `.ptx` files start with
-   `// Fingerprint:` (`xla inspect <dump-dir>` lists them).
-2. Run `bundle populate` with `--arch` set to the ptxas target name XLA uses
-   for the GPU (for example `sm_90a` on H100) and `--cuda-version` set to the
-   libnvptxcompiler major.minor XLA will load (for example `13.5`).
-3. Run XLA with:
+### 1. Dump PTX and inspect the headers
+
+Dump PTX from an XLA build at or after `4eb573d`, for example with
+`--xla_dump_to=<dump-dir>`, then check what the example will read:
+
+```bash
+python -m xla_ciq.cli xla inspect <dump-dir>
+python -m xla_ciq.cli xla inspect <dump-dir>/<module>.ptx --json
+```
+
+Inspection lists each kernel's fingerprint (shown C-escaped, as in the PTX
+comment), launch dimensions, shared memory, argument shapes, and TMA
+layouts, plus files without a header. A `// Fingerprint:` line that is not
+followed by a `// GpuKernelSpec:` line is reported as an error.
+
+### 2. Populate the database
+
+Run `bundle populate` with `--arch` set to the ptxas target name XLA uses for
+the GPU (for example `sm_90a` on H100) and `--cuda-version` set to the
+libnvptxcompiler major.minor XLA will load (for example `13.5`). Real timing
+requires an explicit `--real` flag (see
+[Illustrative real timing](#illustrative-real-timing)):
+
+```bash
+python -m xla_ciq.cli bundle populate ./compileiq_db.pb \
+  --input <dump-dir>/<module>.ptx \
+  --arch sm_90a \
+  --cuda-version 13.5 \
+  --generations 5 \
+  --pool-size 32 \
+  --task-timeout 30 \
+  --num-workers 1 \
+  --real
+```
+
+Kernels can be chosen with `--input <file.ptx>` (repeatable), `--dump-dir`
+(every PTX file with a header), and `--kernel-name` (repeatable filter by the
+spec's kernel name).
+
+For each kernel, the example:
+
+1. unescapes the fingerprint; the unescaped string is the database key;
+2. launches with the header's grid, block, and shared memory, after checking
+   the block against any PTX `.reqntid`;
+3. sizes zero-filled pointer buffers from the largest argument in the header
+   (raised by `--min-arg-bytes`), with extra headroom found by an
+   out-of-process probe;
+4. builds TMA descriptors from the header's `tma_metadata`, the same ones XLA
+   builds (see [TMA descriptor layouts](#tma-descriptor-layouts));
+5. searches PTXAS controls through CompileIQ with the search space for
+   `--cuda-version`'s major.minor, and re-measures the winner; and
+6. stores the ACF under the fingerprint with `gpu_arch` from `--arch` and
+   `cuda_version` written as `X.Y.0`.
+
+An existing entry for the same fingerprint, `gpu_arch`, and `cuda_version` is
+preserved by default; `--replace` replaces it. Entries for other
+architectures or CUDA versions under the same fingerprint are kept. A
+re-measured winner that is not faster than the baseline is not stored (and
+an existing entry for that combination is removed) unless
+`--keep-slower-acf` is set. Two PTX files with the same fingerprint are
+searched once.
+
+### 3. Run XLA with the database
 
 ```bash
 --xla_gpu_enable_libnvjitlink=false
@@ -141,7 +215,7 @@ protobuf text format; any other path is written as binary. XLA reads either.
 --xla_gpu_compileiq_db_path=<path to the database>
 ```
 
-### The `X.Y.0` rule for `cuda_version`
+### Matching rules: the `X.Y.0` rule and `gpu_arch`
 
 XLA compares each entry's `cuda_version` with
 `SemanticVersion{major, minor, 0}.ToString()` built from libnvptxcompiler's
@@ -159,15 +233,6 @@ entry that does not have the `X.Y.0` form.
 Real execution must be selected explicitly with `--real`. It requires
 CompileIQ, `ptxas`, a compatible NVIDIA GPU, and PTX with an XLA header.
 
-```bash
-python -m xla_ciq.cli bundle populate ./compileiq_db.pb \
-  --input <dump-dir>/<module>.ptx \
-  --arch sm_90a \
-  --cuda-version 13.5 \
-  --real \
-  --task-timeout 30
-```
-
 The real path is a synthetic timing probe. It launches with the grid, block,
 and shared memory from the header, creates zero-filled, independent buffers
 for pointer parameters sized from the largest kernel argument, and does not
@@ -184,16 +249,75 @@ version.
 `--task-timeout` is CompileIQ's per-objective timeout. It is not an overall
 search deadline.
 
-Tensor Memory Accelerator (TMA) descriptor layouts come from the header's
-`tma_metadata`, which records the descriptors XLA builds. XLA builds TMA
-descriptors itself and a `CompileIqDb` carries only ACF bytes, so `bundle
-populate` refuses a search whose measured layout differs from the header's.
-`--tensor-maps` can supply layouts for parameters the header does not
-describe; to time a different layout for a header descriptor, use it with
-`bundle evaluate`, which does not write the database. Tile sweeping
-(`--sweep-tensor-map-tiles`) is retained as an experiment under the same rule:
-a winner whose box or swizzle differs from the seed is rejected before the
-database is written.
+## TMA descriptor layouts
+
+The header's `tma_metadata` records the Tensor Memory Accelerator (TMA)
+descriptors XLA builds at run time (element size, global dimensions and
+strides, box, element strides, swizzle), so TMA kernels usually need nothing
+extra. A `CompileIqDb` carries only ACF bytes, and XLA builds the descriptors
+itself, so `bundle populate` always times a kernel with the header's
+descriptors: an ACF timed with any other descriptor would be applied by XLA to
+a launch it was never timed with.
+
+`--tensor-maps <file.json>` supplies a layout per kernel and parameter index.
+In `bundle populate` it fills in parameters the header does not describe. An
+entry for a parameter the header does describe may only repeat the header's
+layout, and the header's descriptor is launched either way. Any dtype with the
+header's element size counts as a repeat, since XLA encodes the descriptor's
+data type from the element size alone (`UINT8` to `UINT64`). An entry that
+changes the dimensions, box, element strides, swizzle, or element size stops
+populate with an error. To time a different layout, pass `--tensor-maps` to
+`bundle evaluate`, which never writes the database. Header descriptors with
+interleaving or non-dense strides are not supported by the synthetic launcher,
+so populate skips those kernels.
+
+Tile sweeping (`--sweep-tensor-map-tiles`) is retained as an experiment. It
+searches legal box and swizzle settings jointly with PTXAS controls, but a
+winner whose box or swizzle differs from the seed is rejected before the
+database is written. A seed-equivalent winner is stored.
+
+## Inspect the database
+
+```bash
+python -m xla_ciq.cli bundle inspect ./compileiq_db.pb
+python -m xla_ciq.cli bundle inspect ./compileiq_db.pb --json
+```
+
+Inspection lists each fingerprint and its `(gpu_arch, cuda_version)` entries
+with content sizes and SHA-256 digests. It exits non-zero and lists problems
+when an entry is one XLA would never select: a `cuda_version` not in `X.Y.0`
+form, an unrecognized `gpu_arch`, empty content, or a duplicate
+`(gpu_arch, cuda_version)` that the first entry shadows.
+
+## Check selection and re-measure
+
+```bash
+python -m xla_ciq.cli bundle evaluate ./compileiq_db.pb \
+  --input tests/fixtures/xla_dump/module_0001.fusion_demo.sm_90a.ptx \
+  --mock \
+  --json
+```
+
+Evaluation reads the fingerprint from each input's header and selects an ACF
+with XLA's rule for `--arch` and `--cuda-version`. A kernel with no matching
+entry is reported as failed, since XLA would compile it without an ACF. With
+`--real`, it compares synthetic launch timing with and without the ACF. It
+does not validate kernel outputs.
+
+## Failure and write behavior
+
+- A missing or malformed header, invalid `--arch`, or a `--cuda-version`
+  XLA would never match fails before search.
+- PTX files without a header are skipped when found through `--dump-dir`,
+  and rejected when passed with `--input`.
+- A database with `format_version` other than 0 is rejected.
+- A scalar parameter or a cluster launch is rejected or skipped before a
+  real launch.
+- A kernel that cannot be launched safely is left out of the database.
+- A search error stops the invocation without writing the database.
+- Database writes use a temporary file followed by replacement, and refuse
+  to write entries XLA could not select.
+- Real GPU, output correctness, and XLA applying the database are outside CI.
 
 Review all command options with:
 
