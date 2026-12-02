@@ -350,7 +350,8 @@ def require_ptx_header(path: Path) -> PtxKernelHeader:
     if header is None:
         raise PtxHeaderError(
             f"{path} has no '// Fingerprint:' header. Dump PTX with an XLA build "
-            "that includes openxla/xla#53032 (for example --xla_dump_to=<dir>); "
+            "that includes openxla/xla#53032, with --xla_dump_to=<dir> and "
+            "--xla_dump_emitter_re=ptx; "
             "XLA writes the header only for kernels that have a GpuKernelSpec"
         )
     return header

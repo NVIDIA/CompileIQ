@@ -82,11 +82,13 @@ from `thunk_sequence.txt` and HLO text in the dump. Those are removed:
 
 ## Requirements
 
-- Python 3.11, 3.12, or 3.13
+- Python 3.11, 3.12, 3.13, or 3.14
 - The parent CompileIQ checkout and its normal runtime dependencies
 - Click and protobuf for mock and inspection commands
-- CUDA Python, a CUDA Toolkit installation, and a compatible NVIDIA GPU for
-  illustrative real timing
+- For illustrative real timing: CUDA Python, a compatible NVIDIA GPU, and a
+  CUDA Toolkit whose `ptxas` is on `PATH`. That `ptxas` should be the same
+  CUDA major.minor release as the libnvptxcompiler XLA will load, since an
+  ACF is tuned for one compiler version.
 
 To produce a database XLA will apply, you also need:
 
@@ -147,8 +149,18 @@ and diff. Any other suffix is written as binary. XLA reads either format.
 
 ### 1. Dump PTX and inspect the headers
 
-Dump PTX from an XLA build at or after `4eb573d`, for example with
-`--xla_dump_to=<dump-dir>`, then check what the example will read:
+Run your program with an XLA build at or after `4eb573d` and these flags.
+XLA writes PTX files to the dump directory only when
+`--xla_dump_emitter_re` is set, and the libnvptxcompiler flags match the
+ones used in [step 3](#3-run-xla-with-the-database), so the dumped kernels
+are compiled the same way as when XLA applies the database:
+
+```bash
+export XLA_FLAGS="--xla_dump_to=<dump-dir> --xla_dump_emitter_re=ptx \
+  --xla_gpu_enable_libnvjitlink=false --xla_gpu_enable_libnvptxcompiler=true"
+```
+
+Then check what the example will read:
 
 ```bash
 python -m xla_ciq.cli xla inspect <dump-dir>
@@ -160,12 +172,24 @@ comment), launch dimensions, shared memory, argument shapes, and TMA
 layouts, plus files without a header. A `// Fingerprint:` line that is not
 followed by a `// GpuKernelSpec:` line is reported as an error.
 
+Not every kernel in a program can be tuned:
+
+- only kernels XLA compiles from PTX have a PTX file. Operations XLA hands
+  to a library, such as a GEMM run by cuBLAS or a convolution run by cuDNN,
+  produce no PTX and cannot be tuned here;
+- XLA writes the header only for kernels that have a `GpuKernelSpec`; and
+- the real timing path rejects kernels with scalar value parameters and
+  kernels launched with thread block clusters (see
+  [Illustrative real timing](#illustrative-real-timing)).
+
 ### 2. Populate the database
 
 Run `bundle populate` with `--arch` set to the ptxas target name XLA uses for
 the GPU (for example `sm_90a` on H100) and `--cuda-version` set to the
-libnvptxcompiler major.minor XLA will load (for example `13.5`). Real timing
-requires an explicit `--real` flag (see
+libnvptxcompiler major.minor XLA will load (for example `13.5`). Both
+`populate` and `evaluate` default to `--arch sm_90a` and
+`--cuda-version 13.5`, so set them explicitly for any other GPU or CUDA
+release. Real timing requires an explicit `--real` flag (see
 [Illustrative real timing](#illustrative-real-timing)):
 
 ```bash
@@ -209,11 +233,17 @@ searched once.
 
 ### 3. Run XLA with the database
 
+XLA applies ACFs only when it compiles PTX with libnvptxcompiler, so the
+database flag needs the same two compiler flags as the dump in step 1:
+
 ```bash
---xla_gpu_enable_libnvjitlink=false
---xla_gpu_enable_libnvptxcompiler=true
---xla_gpu_compileiq_db_path=<path to the database>
+export XLA_FLAGS="--xla_gpu_enable_libnvjitlink=false \
+  --xla_gpu_enable_libnvptxcompiler=true \
+  --xla_gpu_compileiq_db_path=<path to the database>"
 ```
+
+To check which kernels will get an ACF, and to re-measure them, see
+[Check selection and re-measure](#check-selection-and-re-measure).
 
 ### Matching rules: the `X.Y.0` rule and `gpu_arch`
 
@@ -301,8 +331,20 @@ python -m xla_ciq.cli bundle evaluate ./compileiq_db.pb \
 Evaluation reads the fingerprint from each input's header and selects an ACF
 with XLA's rule for `--arch` and `--cuda-version`. A kernel with no matching
 entry is reported as failed, since XLA would compile it without an ACF. With
-`--real`, it compares synthetic launch timing with and without the ACF. It
-does not validate kernel outputs.
+`--real`, it compares synthetic launch timing with and without the ACF, using
+the same GPU requirements as `populate --real`:
+
+```bash
+python -m xla_ciq.cli bundle evaluate ./compileiq_db.pb \
+  --input <dump-dir>/<module>.ptx \
+  --arch sm_90a \
+  --cuda-version 13.5 \
+  --rounds 5 \
+  --timing-trials 10 \
+  --real
+```
+
+It does not validate kernel outputs.
 
 ## Failure and write behavior
 
