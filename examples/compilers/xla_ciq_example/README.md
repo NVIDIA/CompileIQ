@@ -14,12 +14,13 @@ compatibility promise or roadmap commitment.
 
 ## How it fits with XLA
 
-XLA's CompileIQ support (openxla/xla commit `4eb573d`) loads a `CompileIqDb`
+XLA's CompileIQ support (openxla/xla commit `4eb573d`, with major.minor
+version matching from commit `af18050`) loads a `CompileIqDb`
 when it compiles PTX with libnvptxcompiler. XLA reads the database as text or
 binary protobuf and requires `format_version == 0`. For each kernel it looks
 up the kernel fingerprint and applies the first ACF whose `gpu_arch` equals
 `GetPtxAsTargetName()` (for example `sm_90a`) and whose `cuda_version`
-matches the loaded libnvptxcompiler, passing `--apply-controls=<tmpfile>` to
+equals the loaded libnvptxcompiler's major.minor (for example `13.5`), passing `--apply-controls=<tmpfile>` to
 the compiler. Kernels without a matching entry compile without an ACF.
 
 Since openxla/xla#53032, XLA also writes a two-line header at the top of each
@@ -40,7 +41,7 @@ descriptor layouts used for synthetic timing.
 | --- | --- |
 | Search algorithms and compiler search-space primitives | Parent CompileIQ package |
 | Kernel fingerprint and the PTX header format | XLA (openxla/xla#53032) |
-| `CompileIqDb` schema, lookup, and applying an ACF | XLA (openxla/xla commit `4eb573d`) |
+| `CompileIqDb` schema, lookup, and applying an ACF | XLA (openxla/xla commits `4eb573d` and `af18050`) |
 | Reading the header, synthetic timing, writing the database | This example |
 | Correctness of tuned kernels | Not checked by this example |
 
@@ -92,8 +93,9 @@ from `thunk_sequence.txt` and HLO text in the dump. Those are removed:
 
 To produce a database XLA will apply, you also need:
 
-- an XLA build at or after openxla/xla commit `4eb573d` (it includes the
-  PTX header from openxla/xla#53032);
+- an XLA build at or after openxla/xla commit `af18050`, which matches
+  `cuda_version` on major.minor (it also includes the PTX header from
+  openxla/xla#53032 and the database support from `4eb573d`);
 - libnvptxcompiler from CUDA 13.5 or newer. With an older library, XLA
   reports that it does not support ACFs when a database is configured; and
 - XLA flags that select libnvptxcompiler rather than nvJitLink (see
@@ -149,7 +151,7 @@ and diff. Any other suffix is written as binary. XLA reads either format.
 
 ### 1. Dump PTX and inspect the headers
 
-Run your program with an XLA build at or after `4eb573d` and these flags.
+Run your program with an XLA build at or after `af18050` and these flags.
 XLA writes PTX files to the dump directory only when
 `--xla_dump_emitter_re` is set, and the libnvptxcompiler flags match the
 ones used in [step 3](#3-run-xla-with-the-database), so the dumped kernels
@@ -221,7 +223,7 @@ For each kernel, the example:
 5. searches PTXAS controls through CompileIQ with the search space for
    `--cuda-version`'s major.minor, and re-measures the winner; and
 6. stores the ACF under the fingerprint with `gpu_arch` from `--arch` and
-   `cuda_version` written as `X.Y.0`.
+   `cuda_version` written as `X.Y`.
 
 An existing entry for the same fingerprint, `gpu_arch`, and `cuda_version` is
 preserved by default; `--replace` replaces it. Entries for other
@@ -245,15 +247,20 @@ export XLA_FLAGS="--xla_gpu_enable_libnvjitlink=false \
 To check which kernels will get an ACF, and to re-measure them, see
 [Check selection and re-measure](#check-selection-and-re-measure).
 
-### Matching rules: the `X.Y.0` rule and `gpu_arch`
+### Matching rules: the `X.Y` rule and `gpu_arch`
 
-XLA compares each entry's `cuda_version` with
-`SemanticVersion{major, minor, 0}.ToString()` built from libnvptxcompiler's
-reported version. The library reports only major and minor, so the comparison
-value always ends in `.0`: CUDA 13.5 matches `"13.5.0"`, never `"13.5"` or
-`"13.5.1"`. This example accepts `--cuda-version 13.5` or `13.5.0`, always
-stores `"13.5.0"`, rejects a non-zero patch, and `bundle inspect` flags any
-entry that does not have the `X.Y.0` form.
+XLA compares each entry's `cuda_version` with `"<major>.<minor>"` built from
+libnvptxcompiler's reported version: CUDA 13.5 matches `"13.5"`, never
+`"13.5.0"` or `"13.5.1"`. The library reports only major and minor, and the
+compiler accepts an ACF tuned with any patch release of the same
+major.minor, so the patch is not recorded. A patch release can change code
+generation, though, so re-measure after a patch upgrade (see
+[Check selection and re-measure](#check-selection-and-re-measure)).
+
+This example accepts `--cuda-version 13.5` or `13.5.x`, always stores
+`"13.5"`, and `bundle inspect` flags any entry that does not have the `X.Y`
+form. XLA builds before commit `af18050` compared against `"13.5.0"` instead,
+so a database written by this example needs an XLA build that includes it.
 
 `gpu_arch` must equal XLA's `GetPtxAsTargetName()` for the device, such as
 `sm_90a` or `sm_100a`.
@@ -315,7 +322,7 @@ python -m xla_ciq.cli bundle inspect ./compileiq_db.pb --json
 
 Inspection lists each fingerprint and its `(gpu_arch, cuda_version)` entries
 with content sizes and SHA-256 digests. It exits non-zero and lists problems
-when an entry is one XLA would never select: a `cuda_version` not in `X.Y.0`
+when an entry is one XLA would never select: a `cuda_version` not in `X.Y`
 form, an unrecognized `gpu_arch`, empty content, or a duplicate
 `(gpu_arch, cuda_version)` that the first entry shadows.
 

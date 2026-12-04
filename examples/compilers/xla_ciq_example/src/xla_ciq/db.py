@@ -5,9 +5,10 @@ XLA loads the file named by `--xla_gpu_compileiq_db_path` as text or binary
 protobuf, requires `format_version == 0`, looks up the kernel fingerprint,
 and applies the first `AdvancedControlFile` whose fields match:
 
-- `cuda_version == SemanticVersion{major, minor, 0}.ToString()` for the
-  loaded libnvptxcompiler. The library reports only major and minor, so the
-  stored value is always `"<major>.<minor>.0"`, for example `"13.5.0"`.
+- `cuda_version == "<major>.<minor>"` of the loaded libnvptxcompiler, for
+  example `"13.5"` (openxla/xla commit af18050). The library reports only
+  major and minor, and the compiler accepts an ACF from any patch release of
+  the same major.minor, so the patch is not stored.
 - `gpu_arch == cc.GetPtxAsTargetName()`, for example `"sm_90a"`.
 
 This module mirrors that lookup and refuses to write entries XLA could never
@@ -42,30 +43,24 @@ class DbError(ValueError):
 
 
 def normalize_cuda_version(value: str) -> str:
-    """Return the `X.Y.0` string XLA compares against.
+    """Return the `X.Y` string XLA compares against.
 
-    Accepts `X.Y` or `X.Y.0`. A non-zero patch is rejected because XLA builds
-    the comparison value from libnvptxcompiler's major and minor only, so an
-    entry stored as `13.5.1` would never be selected.
+    Accepts `X.Y` or `X.Y.Z`. A patch is dropped: XLA builds the comparison
+    value from libnvptxcompiler's major and minor only, and the compiler
+    accepts an ACF tuned on any patch release of the same major.minor.
     """
     match = _CUDA_VERSION_RE.match(str(value).strip())
     if not match:
-        raise DbError(f"invalid CUDA version {value!r}; expected X.Y or X.Y.0")
-    major, minor, patch = match.groups()
-    if patch is not None and int(patch) != 0:
-        raise DbError(
-            f"CUDA version {value!r} has a non-zero patch; XLA matches "
-            f"{int(major)}.{int(minor)}.0 because libnvptxcompiler reports only "
-            "major.minor"
-        )
-    return f"{int(major)}.{int(minor)}.0"
+        raise DbError(f"invalid CUDA version {value!r}; expected X.Y or X.Y.Z")
+    major, minor, _patch = match.groups()
+    return f"{int(major)}.{int(minor)}"
 
 
 def _is_canonical_cuda_version(value: str) -> bool:
-    """True when a stored value is exactly what XLA builds, e.g. `13.5.0`.
+    """True when a stored value is exactly what XLA builds, e.g. `13.5`.
 
-    XLA compares strings, so `013.05.0` or `13.5.0 ` never match even though
-    they name the same release.
+    XLA compares strings, so `13.5.0`, `013.05` or `13.5 ` never match even
+    though they name the same release.
     """
     try:
         return normalize_cuda_version(value) == value
@@ -75,8 +70,7 @@ def _is_canonical_cuda_version(value: str) -> bool:
 
 def major_minor(cuda_version: str) -> str:
     """`13.5.0` or `13.5` -> `13.5`, the form CompileIQ search spaces use."""
-    major, minor, _ = normalize_cuda_version(cuda_version).split(".")
-    return f"{major}.{minor}"
+    return normalize_cuda_version(cuda_version)
 
 
 def validate_gpu_arch(value: str) -> str:
@@ -263,8 +257,8 @@ def db_problems(db: CompileIqDb) -> list[str]:
                 problems.append(f"{where} has empty content")
             if not _is_canonical_cuda_version(acf.cuda_version):
                 problems.append(
-                    f"{where} cuda_version {acf.cuda_version!r} is not X.Y.0 as "
-                    "XLA writes it (for example '13.5.0'), so XLA never matches it"
+                    f"{where} cuda_version {acf.cuda_version!r} is not X.Y as "
+                    "XLA writes it (for example '13.5'), so XLA never matches it"
                 )
             if not _GPU_ARCH_RE.match(acf.gpu_arch):
                 problems.append(f"{where} gpu_arch {acf.gpu_arch!r} is not a ptxas target name")

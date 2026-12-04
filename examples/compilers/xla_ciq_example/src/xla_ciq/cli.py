@@ -16,7 +16,7 @@ from xla_ciq.commands.xla_inspect import run_xla_inspect
 
 _CUDA_VERSION_HELP = (
     "CUDA major.minor of the libnvptxcompiler XLA will use (13.5 or newer). "
-    "Stored as X.Y.0, which is the only form XLA matches"
+    "Stored as X.Y, which is the only form XLA matches; a patch is dropped"
 )
 _ARCH_HELP = "ptxas target name XLA reports for the GPU, e.g. sm_90a or sm_100a"
 

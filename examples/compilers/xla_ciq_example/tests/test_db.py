@@ -27,14 +27,20 @@ FP = 'fusion_demo\x01"v1"'
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [("13.5", "13.5.0"), ("13.5.0", "13.5.0"), (" 13.10 ", "13.10.0"), ("14.0", "14.0.0")],
+    [
+        ("13.5", "13.5"),
+        ("13.5.0", "13.5"),
+        ("13.5.1", "13.5"),
+        (" 13.10 ", "13.10"),
+        ("14.0.2", "14.0"),
+    ],
 )
-def test_cuda_version_is_stored_as_major_minor_zero(value, expected):
+def test_cuda_version_is_stored_as_major_minor(value, expected):
     assert normalize_cuda_version(value) == expected
 
 
-@pytest.mark.parametrize("value", ["13.5.1", "13", "13.x", "", "v13.5"])
-def test_cuda_version_rejects_forms_xla_never_matches(value):
+@pytest.mark.parametrize("value", ["13", "13.x", "", "v13.5", "13.5.1.2"])
+def test_cuda_version_rejects_malformed_versions(value):
     with pytest.raises(DbError):
         normalize_cuda_version(value)
 
@@ -61,7 +67,7 @@ def test_writer_uses_xla_field_values():
         db, fingerprint=FP, gpu_arch="sm_90a", cuda_version="13.5", content=b"acf"
     ) == "added"
     acf = db.control_files[FP].files[0]
-    assert acf.cuda_version == "13.5.0"
+    assert acf.cuda_version == "13.5"
     assert acf.gpu_arch == "sm_90a"
     assert acf.content == b"acf"
     assert db.format_version == 0
@@ -89,7 +95,7 @@ format_version: 0
 control_files {
   key: "fusion_demo\\001\\"v1\\""
   value {
-    files { content: "acf-bytes" gpu_arch: "sm_90a" cuda_version: "13.5.0" }
+    files { content: "acf-bytes" gpu_arch: "sm_90a" cuda_version: "13.5" }
   }
 }
 """
@@ -121,23 +127,25 @@ def test_rejects_garbage():
 def test_find_acf_uses_first_match_like_xla():
     db = new_db()
     files = db.control_files[FP].files
-    files.add(content=b"first", gpu_arch="sm_90a", cuda_version="13.5.0")
-    files.add(content=b"second", gpu_arch="sm_90a", cuda_version="13.5.0")
-    files.add(content=b"other-arch", gpu_arch="sm_100a", cuda_version="13.5.0")
+    files.add(content=b"first", gpu_arch="sm_90a", cuda_version="13.5")
+    files.add(content=b"second", gpu_arch="sm_90a", cuda_version="13.5")
+    files.add(content=b"other-arch", gpu_arch="sm_100a", cuda_version="13.5")
     assert find_acf(db, FP, gpu_arch="sm_90a", cuda_version="13.5").content == b"first"
+    assert find_acf(db, FP, gpu_arch="sm_90a", cuda_version="13.5.2").content == b"first"
     assert find_acf(db, FP, gpu_arch="sm_90a", cuda_version="13.6") is None
     assert find_acf(db, FP, gpu_arch="sm_89", cuda_version="13.5") is None
     assert find_acf(db, "missing", gpu_arch="sm_90a", cuda_version="13.5") is None
     assert any("only uses the first" in p for p in db_problems(db))
 
 
-def test_find_acf_does_not_match_an_x_y_entry():
-    # XLA compares against "13.5.0", so an entry stored as "13.5" never applies.
+def test_find_acf_does_not_match_an_x_y_z_entry():
+    # XLA compares against "13.5" (openxla/xla af18050), so an entry stored as
+    # "13.5.0", which XLA at 4eb573d matched, never applies.
     db = new_db()
-    db.control_files[FP].files.add(content=b"x", gpu_arch="sm_90a", cuda_version="13.5")
+    db.control_files[FP].files.add(content=b"x", gpu_arch="sm_90a", cuda_version="13.5.0")
     assert find_acf(db, FP, gpu_arch="sm_90a", cuda_version="13.5") is None
-    assert any("not X.Y.0" in p for p in db_problems(db))
-    with pytest.raises(DbError, match="not X.Y.0"):
+    assert any("not X.Y" in p for p in db_problems(db))
+    with pytest.raises(DbError, match="not X.Y"):
         encode_db(db)
 
 
@@ -220,7 +228,7 @@ def test_save_keeps_the_existing_file_mode(tmp_path):
     assert path.stat().st_mode & 0o777 == 0o640
 
 
-@pytest.mark.parametrize("stored", ["013.05.0", "13.05.0", "13.5.00", "13.5", "13.5.0 "])
+@pytest.mark.parametrize("stored", ["013.05", "13.05", "13.5.0", "13.5.1", "13.5 "])
 def test_inspect_rejects_noncanonical_stored_cuda_version(stored):
     db = new_db()
     acf = db.control_files[FP].files.add()
@@ -236,7 +244,7 @@ def test_inspect_rejects_noncanonical_stored_cuda_version(stored):
 def test_inspect_accepts_canonical_stored_cuda_version():
     db = new_db()
     upsert_acf(db, fingerprint=FP, gpu_arch="sm_90a", cuda_version="13.5", content=b"x")
-    assert db.control_files[FP].files[0].cuda_version == "13.5.0"
+    assert db.control_files[FP].files[0].cuda_version == "13.5"
     assert db_problems(db) == []
 
 

@@ -40,21 +40,20 @@ def test_populate_writes_compileiq_db_keyed_by_unescaped_fingerprint(tmp_path, c
     assert list(loaded.control_files) == [DEMO_FINGERPRINT]
     (acf,) = loaded.control_files[DEMO_FINGERPRINT].files
     assert acf.gpu_arch == "sm_90a"
-    assert acf.cuda_version == "13.5.0"
+    assert acf.cuda_version == "13.5"
     assert acf.content.startswith(b"MOCK-ACF-v2\n")
 
 
 def test_populate_normalizes_cuda_version_and_arch(tmp_path):
     db = tmp_path / "db.pb"
-    assert _populate(db, "--cuda-version", "13.6.0", "--arch", "sm_100a") == 0
+    assert _populate(db, "--cuda-version", "13.6.2", "--arch", "sm_100a") == 0
     (acf,) = load_db(db).control_files[DEMO_FINGERPRINT].files
-    assert (acf.gpu_arch, acf.cuda_version) == ("sm_100a", "13.6.0")
+    assert (acf.gpu_arch, acf.cuda_version) == ("sm_100a", "13.6")
 
 
 @pytest.mark.parametrize(
     ("option", "value", "message"),
     [
-        ("--cuda-version", "13.5.1", "non-zero patch"),
         ("--cuda-version", "13", "expected X.Y"),
         ("--arch", "90a", "ptxas target name"),
     ],
@@ -71,7 +70,7 @@ def test_populate_text_format_when_suffix_says_so(tmp_path):
     assert _populate(db) == 0
     text = db.read_text()
     assert 'key: "(0x16,1x16wm)fused_concatenate {\\n' in text
-    assert 'cuda_version: "13.5.0"' in text
+    assert 'cuda_version: "13.5"' in text
     assert find_acf(load_db(db), DEMO_FINGERPRINT, gpu_arch="sm_90a", cuda_version="13.5")
 
 
@@ -105,9 +104,9 @@ def test_populate_adds_a_second_arch_and_version_under_one_fingerprint(tmp_path)
     assert _populate(db, "--cuda-version", "13.6") == 0
     files = load_db(db).control_files[DEMO_FINGERPRINT].files
     assert sorted((f.gpu_arch, f.cuda_version) for f in files) == [
-        ("sm_100a", "13.5.0"),
-        ("sm_90a", "13.5.0"),
-        ("sm_90a", "13.6.0"),
+        ("sm_100a", "13.5"),
+        ("sm_90a", "13.5"),
+        ("sm_90a", "13.6"),
     ]
 
 

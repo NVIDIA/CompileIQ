@@ -26,7 +26,7 @@ def test_bundle_inspect_text(tmp_path, capsys):
     assert "fingerprints: 1" in out
     assert "control_files: 2" in out
     assert f"fingerprint={DEMO_ESCAPED}\n" in out
-    assert "gpu_arch=sm_90a cuda_version=13.5.0 acf_bytes=9" in out
+    assert "gpu_arch=sm_90a cuda_version=13.5 acf_bytes=9" in out
     assert "problem:" not in out
 
 
@@ -41,7 +41,7 @@ def test_bundle_inspect_json(tmp_path, capsys):
     assert entry["escaped_fingerprint"] == DEMO_ESCAPED
     assert entry["files"][0] == {
         "gpu_arch": "sm_90a",
-        "cuda_version": "13.5.0",
+        "cuda_version": "13.5",
         "acf_bytes": 9,
         "content_sha256": content_sha256(b"acf-bytes"),
     }
@@ -52,10 +52,10 @@ def test_bundle_inspect_reports_entries_xla_would_skip(tmp_path, capsys):
     path = tmp_path / "db.textproto"
     path.write_text(
         'control_files { key: "k" value { files { content: "x" gpu_arch: "sm_90a" '
-        'cuda_version: "13.5" } } }\n'
+        'cuda_version: "13.5.0" } } }\n'
     )
     assert main(["bundle", "inspect", str(path)]) == 1
-    assert "not X.Y.0" in capsys.readouterr().out
+    assert "not X.Y as" in capsys.readouterr().out
 
 
 def test_bundle_inspect_missing_and_unsupported(tmp_path, capsys):

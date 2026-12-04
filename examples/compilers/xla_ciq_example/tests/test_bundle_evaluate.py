@@ -27,7 +27,7 @@ def test_bundle_evaluate_mock_selects_by_header_fingerprint(tmp_path, capsys):
     assert entry["ok"] is True
     assert entry["kernel_name"] == "fusion_demo"
     assert entry["fingerprint"] == DEMO_ESCAPED
-    assert entry["cuda_version"] == "13.5.0"
+    assert entry["cuda_version"] == "13.5"
     assert entry["content_sha256"] == content_sha256(ACF)
 
 
@@ -68,5 +68,5 @@ def test_bundle_evaluate_rejects_bad_options(tmp_path):
     _seed(path)
     base = ["bundle", "evaluate", str(path), "--input", str(DEMO_PTX)]
     assert main([*base, "--rounds", "0"]) == 2
-    assert main([*base, "--cuda-version", "13.5.2"]) == 2
+    assert main([*base, "--cuda-version", "13"]) == 2
     assert main(["bundle", "evaluate", str(tmp_path / "nope.pb"), "--input", str(DEMO_PTX)]) == 2
