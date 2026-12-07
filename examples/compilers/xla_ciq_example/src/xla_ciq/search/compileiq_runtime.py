@@ -9,12 +9,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from xla_ciq.search.cuda_runtime import CudaError
-from xla_ciq.search.ptx_meta import (
-    inspect_ptx_entry,
-    resolve_block_size,
-    validate_synthetic_launch_params,
-)
+from xla_ciq.search.cuda_runtime import CudaError, tensor_map_data_type
 from xla_ciq.search.ptxas_launch import (
     measure_kernel_ms,
     ptxas_available,
@@ -22,8 +17,8 @@ from xla_ciq.search.ptxas_launch import (
     time_cubin,
 )
 from xla_ciq.search.launch_probe import measure_isolated_ms, probe_launch
+from xla_ciq.search.kernel_launch import prepare_launch
 from xla_ciq.search.shape_launch import parse_shape_token
-from xla_ciq.search.tensor_map_plan import resolve_tensor_maps
 from xla_ciq.search.tensor_map_search import (
     apply_tile_config,
     build_tile_search_space,
@@ -37,8 +32,7 @@ from xla_ciq.search.types import (
     SearchResult,
     UnlaunchableShapeError,
 )
-from xla_ciq.xla.dump import max_shape_nbytes
-from xla_ciq.xla.launch_config import fallback_launch_config, resolve_launch_config
+from xla_ciq.xla.ptx_header import HEADER_SOURCE, PtxKernelHeader
 from xla_ciq.xla.tensor_map import (
     TensorMapError,
     TensorMapSpec,
@@ -115,56 +109,32 @@ class CompileIqRuntimeEngine:
         cuda_version = request.cuda_version or detect_ptxas_cuda_version()
         search_space_tag = request.search_space_tag or DEFAULT_SEARCH_SPACE_TAG
         ptx_path = str(request.input_path.resolve())
-        try:
-            meta = inspect_ptx_entry(request.input_path.read_text(), request.kernel_name)
-        except ValueError as exc:
-            raise SearchError(str(exc)) from exc
-        if meta.param_count < 1:
-            raise SearchError(
-                f"kernel {request.kernel_name!r} has no .param entries; "
-                "cannot build a CUDA launch"
-            )
-        try:
-            validate_synthetic_launch_params(meta)
-        except ValueError as exc:
-            raise SearchError(str(exc)) from exc
-        try:
-            block_size = resolve_block_size(meta, request.block_size)
-        except ValueError as exc:
-            raise SearchError(str(exc)) from exc
-
-        try:
-            parsed_shape = parse_shape_token(request.shape)
-        except ValueError as exc:
-            raise SearchError(str(exc)) from exc
-
-        dump_dir = Path(request.dump_dir) if request.dump_dir else None
-        launch = resolve_launch_config(
-            kernel_name=request.kernel_name,
-            ptx_path=Path(ptx_path),
-            dump_dir=dump_dir,
-            reqntid=meta.reqntid,
+        header = request.header
+        # XLA builds the descriptor for every parameter the header describes,
+        # so those are launched from the header; overrides only fill gaps.
+        overrides = _overrides_for_undescribed_params(
+            header, _load_tensor_map_overrides(request)
         )
-        if launch is None:
-            launch = fallback_launch_config(
-                numel=parsed_shape.numel,
-                block_size=block_size,
+        try:
+            prepared = prepare_launch(
+                header=header,
+                ptx_text=request.input_path.read_text(),
+                tensor_map_overrides=overrides,
+                min_arg_bytes=request.min_arg_bytes,
             )
-            launch_note = f"REAL: launch={launch.grid}/{launch.block} (heuristic fallback)"
-        else:
-            block_size = launch.block_size
-            launch_note = (
-                f"REAL: launch grid={launch.grid} block={launch.block} "
-                f"shared_mem={launch.shared_memory_bytes} from {launch.source}"
-            )
-
-        footprint_nbytes = request.min_arg_bytes
-        if not footprint_nbytes and dump_dir is not None:
-            footprint_nbytes = max_shape_nbytes(dump_dir, request.kernel_name)
-
-        plan = _resolve_tensor_map_plan(request=request, meta=meta, dump_dir=dump_dir)
+        except ValueError as exc:
+            raise SearchError(str(exc)) from exc
+        meta = prepared.meta
+        launch = prepared.launch
+        block_size = launch.block_size
+        plan = prepared.plan
         if not plan.is_complete:
             raise UnlaunchableShapeError(plan.describe_gap(meta))
+        # Fail before searching: an override that changes a header descriptor
+        # can never produce a result the database may hold.
+        _require_header_layouts(header, plan.specs)
+        footprint_nbytes = prepared.footprint_nbytes
+        footprint_token = prepared.footprint_token
 
         # Probe out of process: a faulting launch poisons this process for good,
         # so the buffer size is settled before any in-process timing happens.
@@ -172,36 +142,38 @@ class CompileIqRuntimeEngine:
             ptx_path=ptx_path,
             kernel_name=request.kernel_name,
             arch=request.arch,
-            shape=request.shape,
+            shape=footprint_token,
             block_size=block_size,
             num_args=meta.param_count,
             grid=launch.grid,
             block=launch.block,
             shared_memory_bytes=launch.shared_memory_bytes,
-            shape_nbytes=parsed_shape.nbytes,
+            shape_nbytes=footprint_nbytes,
             footprint_nbytes=footprint_nbytes,
             tensor_maps=plan.specs,
         )
         if probe is None:
             raise UnlaunchableShapeError(
                 f"no safe CUDA launch found for {request.kernel_name!r} "
-                f"shape={request.shape} (grid={launch.grid} block={launch.block}); "
+                f"(grid={launch.grid} block={launch.block}); "
                 "the kernel reads outside every buffer size tried"
             )
         arg_nbytes = probe.arg_nbytes
-        # The probe settles the swizzle mode, which PTX does not record.
+        # Header layouts carry their swizzle; the probe only settles the
+        # swizzle of hand-written layouts that leave it unset.
         tensor_maps = probe.tensor_maps
 
         notes = [
             "REAL: CompileIQ PTXAS runtime search",
             "REAL: illustrative synthetic timing only; kernel outputs are not checked",
             "REAL: CompileIQ isolated worker selected for every candidate",
-            f"REAL: kernel={request.kernel_name} shape={request.shape}",
+            f"REAL: kernel={request.kernel_name} fingerprint={header.escaped_fingerprint}",
             f"REAL: arch={request.arch} cuda_version={cuda_version}",
             f"REAL: search_space_tag={search_space_tag}",
             f"REAL: num_args={meta.param_count} arg_nbytes={arg_nbytes} "
-            f"(shape_nbytes={parsed_shape.nbytes} footprint={footprint_nbytes})",
-            launch_note,
+            f"(largest_argument_nbytes={footprint_nbytes})",
+            f"REAL: launch grid={launch.grid} block={launch.block} "
+            f"shared_mem={launch.shared_memory_bytes} from {launch.source}",
             f"REAL: generations={request.generations} pool_size={request.pool_size}",
             *_tensor_map_notes(meta, tensor_maps),
             f"REAL: CompileIQ per-objective task_timeout_s={request.task_timeout}",
@@ -211,7 +183,7 @@ class CompileIqRuntimeEngine:
             ptx_path=ptx_path,
             kernel_name=request.kernel_name,
             arch=request.arch,
-            shape=request.shape,
+            shape=footprint_token,
             block_size=block_size,
             num_args=meta.param_count,
             timing_trials=request.timing_trials,
@@ -245,14 +217,23 @@ class CompileIqRuntimeEngine:
         ptxas_space = PtxasSearchSpace(version=cuda_version, tag=search_space_tag)
         search_space: object = ptxas_space
         sweep_indices: tuple[int, ...] = ()
-        if request.sweep_tensor_map_tiles:
+        sweep_tiles = request.sweep_tensor_map_tiles
+        if sweep_tiles:
             if not tensor_maps:
                 raise SearchError(
                     "--sweep-tensor-map-tiles requires at least one tensor map "
-                    "layout (from the dump or --tensor-maps)"
+                    "layout (from the GpuKernelSpec header or --tensor-maps)"
                 )
+            sweep_indices = default_sweep_indices(tensor_maps)
+            if not sweep_indices:
+                # XLA builds header descriptors itself, so their tiles are fixed.
+                sweep_tiles = False
+                notes.append(
+                    "REAL: tile sweep skipped; every tensor map comes from the "
+                    "GpuKernelSpec header, whose layout XLA fixes"
+                )
+        if sweep_tiles:
             try:
-                sweep_indices = default_sweep_indices(tensor_maps)
                 tile_space = build_tile_search_space(
                     tensor_maps, sweep_indices=sweep_indices
                 )
@@ -271,7 +252,7 @@ class CompileIqRuntimeEngine:
             )
 
         search_kwargs_extra: dict = {}
-        if request.sweep_tensor_map_tiles:
+        if sweep_tiles:
             # A rigid kernel rejects most non-seed tiles, so an unlucky first
             # generation must not abort a search that can still fall back to the
             # seed layout.
@@ -330,12 +311,15 @@ class CompileIqRuntimeEngine:
                     f"dims={spec.dims} box={spec.box} swizzle={spec.swizzle_bytes}B"
                 )
 
-        if request.sweep_tensor_map_tiles:
+        if sweep_tiles:
             _require_seed_equivalent_winner(
                 seed_maps=tensor_maps,
                 winning_maps=winning_maps,
                 sweep_indices=sweep_indices,
             )
+        # The result is stored in a CompileIqDb, so the layout it was measured
+        # with must be the one XLA builds, with or without tile sweeping.
+        _require_header_layouts(header, winning_maps)
 
         # Re-measure the winner alone. Search scores are noisy under multi-worker
         # GPU contention and short kernels, so do not trust score_1 as the reported
@@ -359,7 +343,7 @@ class CompileIqRuntimeEngine:
                 notes.append(
                     "REAL: warning: search score did not reproduce under clean "
                     "re-measurement (likely timing noise / GPU contention); "
-                    "bundle metadata uses remeasured_best_ms"
+                    "reported timing uses remeasured_best_ms"
                 )
         if baseline_ms > 0:
             notes.append(f"REAL: speedup={baseline_ms / remeasured_ms:.4f}x")
@@ -396,7 +380,12 @@ def _require_seed_equivalent_winner(
     winning_maps: dict[int, TensorMapSpec],
     sweep_indices: tuple[int, ...],
 ) -> None:
-    """Reject a winner whose swept TMA layout cannot be represented in the bundle."""
+    """Reject a winner whose swept TMA layout XLA would not use.
+
+    XLA builds TMA descriptors itself and a CompileIqDb carries only ACF bytes,
+    so an ACF tuned against a different box or swizzle would be applied to a
+    launch it was never measured with.
+    """
     differences: list[str] = []
     indices = sorted(set(seed_maps) | set(winning_maps) | set(sweep_indices))
     for index in indices:
@@ -416,11 +405,115 @@ def _require_seed_equivalent_winner(
 
     if differences:
         raise SearchError(
-            "winning TMA tile settings differ from the seed and this experiment "
-            "cannot serialize those settings: "
+            "winning TMA tile settings differ from the seed, and a CompileIqDb "
+            "cannot carry descriptor settings for XLA to use: "
             + "; ".join(differences)
-            + ". Bundle not modified."
         )
+
+
+def _same_layout(a: TensorMapSpec, b: TensorMapSpec) -> bool:
+    """True when both layouts encode the same CUtensorMap.
+
+    The data type counts: f16 and bf16 have the same size but encode
+    different descriptors, and XLA encodes neither (it uses UINT16).
+    """
+    return (
+        tensor_map_data_type(a.dtype) == tensor_map_data_type(b.dtype)
+        and _same_geometry(a, b)
+        and a.swizzle_bytes == b.swizzle_bytes
+    )
+
+
+def _same_geometry(a: TensorMapSpec, b: TensorMapSpec) -> bool:
+    """True when both layouts describe the same tensor and tile.
+
+    The dtype spelling is not compared beyond its size, since XLA encodes the
+    descriptor from the element size alone.
+    """
+    return (
+        a.element_size == b.element_size
+        and a.dims == b.dims
+        and a.box == b.box
+        and a.effective_element_strides == b.effective_element_strides
+    )
+
+
+def _overrides_for_undescribed_params(
+    header: PtxKernelHeader, overrides: dict[int, TensorMapSpec]
+) -> dict[int, TensorMapSpec]:
+    """Check `--tensor-maps` entries against the header; keep the ones it lacks.
+
+    An entry for a parameter the header describes must name the same tensor
+    and tile (any dtype of the same element size; a swizzle, if given, must
+    match). It is then dropped, so the launch uses the header's descriptor,
+    which is the one XLA builds. Any other difference is refused, because the
+    resulting ACF would be stored for a launch it was never timed with.
+    """
+    results = header.tensor_map_results()
+    kept: dict[int, TensorMapSpec] = {}
+    differences: list[str] = []
+    for index, override in sorted(overrides.items()):
+        expected = results.get(index)
+        if expected is None:
+            kept[index] = override
+        elif isinstance(expected, TensorMapError):
+            differences.append(
+                f"param[{index}] header descriptor is not supported here "
+                f"({expected}), so no override can reproduce it"
+            )
+        elif not _same_geometry(expected, override) or (
+            override.swizzle_bytes is not None
+            and override.swizzle_bytes != expected.swizzle_bytes
+        ):
+            differences.append(
+                f"param[{index}] header={_layout_settings(expected)} "
+                f"override={_layout_settings(override)}"
+            )
+    if differences:
+        _raise_header_layout_error(differences)
+    return kept
+
+
+def _require_header_layouts(
+    header: PtxKernelHeader, measured_maps: dict[int, TensorMapSpec]
+) -> None:
+    """Reject a database-bound search not measured with XLA's exact descriptors.
+
+    XLA builds each descriptor from the header's `tma_metadata`, and a
+    CompileIqDb carries only ACF bytes, so every header-described layout that
+    is launched (before the search) and won (after it) must encode the same
+    CUtensorMap. `_overrides_for_undescribed_params` already routes overrides
+    for those parameters to the header; this is the backstop. To time other
+    layouts without writing a database, use `bundle evaluate --tensor-maps`.
+    """
+    differences: list[str] = []
+    for index, expected in sorted(header.tensor_map_results().items()):
+        measured = measured_maps.get(index)
+        if isinstance(expected, TensorMapError):
+            if measured is not None:
+                differences.append(
+                    f"param[{index}] header descriptor is not supported here "
+                    f"({expected}), so no override can reproduce it"
+                )
+            continue
+        if measured is None or not _same_layout(expected, measured):
+            differences.append(
+                f"param[{index}] header={_layout_settings(expected)} "
+                f"measured={_layout_settings(measured)}"
+            )
+    if differences:
+        _raise_header_layout_error(differences)
+
+
+def _raise_header_layout_error(differences: list[str]) -> None:
+    raise SearchError(
+        "TMA layout differs from the descriptor XLA builds from the "
+        "GpuKernelSpec header, so the ACF cannot be stored in a CompileIqDb: "
+        + "; ".join(differences)
+        + ". Remove the --tensor-maps entry for this kernel, or use "
+        "`bundle evaluate --tensor-maps` to time the override without "
+        "writing a database"
+    )
 
 
 def _start_tuner(tuner, request: SearchRequest):
@@ -431,30 +524,32 @@ def _start_tuner(tuner, request: SearchRequest):
     )
 
 
+def _layout_settings(spec: TensorMapSpec | None) -> str:
+    if spec is None:
+        return "<missing>"
+    return (
+        f"dims={spec.dims},box={spec.box},"
+        f"element_strides={spec.effective_element_strides},"
+        f"element_size={spec.element_size},swizzle={spec.swizzle_bytes}B,"
+        f"data_type={tensor_map_data_type(spec.dtype)}"
+    )
+
+
 def _tile_settings(spec: TensorMapSpec | None) -> str:
     if spec is None:
         return "<missing>"
     return f"box={spec.box},swizzle={spec.swizzle_bytes}B"
 
 
-def _resolve_tensor_map_plan(*, request: SearchRequest, meta, dump_dir: Path | None):
-    """Descriptor layouts for this kernel, from an explicit file or the dump."""
-    overrides: dict[int, TensorMapSpec] = {}
-    if request.tensor_map_path is not None:
-        try:
-            by_kernel = load_tensor_map_file(Path(request.tensor_map_path))
-        except TensorMapError as exc:
-            raise SearchError(str(exc)) from exc
-        overrides = by_kernel.get(request.kernel_name, {})
+def _load_tensor_map_overrides(request: SearchRequest) -> dict[int, TensorMapSpec]:
+    """Hand-written descriptor layouts that take precedence over the header."""
+    if request.tensor_map_path is None:
+        return {}
     try:
-        return resolve_tensor_maps(
-            meta=meta,
-            ptx_path=Path(request.input_path),
-            dump_dir=dump_dir,
-            overrides=overrides,
-        )
+        by_kernel = load_tensor_map_file(Path(request.tensor_map_path))
     except TensorMapError as exc:
         raise SearchError(str(exc)) from exc
+    return by_kernel.get(request.kernel_name, {})
 
 
 def _tensor_map_notes(meta, tensor_maps: dict[int, TensorMapSpec]) -> list[str]:
@@ -572,7 +667,8 @@ def _format_search_failure(
         inferred = sorted(
             index
             for index, spec in tensor_maps.items()
-            if not spec.source.startswith("file:") and spec.source != "explicit"
+            if not spec.source.startswith(("file:", HEADER_SOURCE))
+            and spec.source != "explicit"
         )
         detail = (
             "every candidate failed to launch while the untuned baseline "
@@ -583,7 +679,8 @@ def _format_search_failure(
         if inferred:
             detail += (
                 f"; the layout for parameter(s) {', '.join(map(str, inferred))} was "
-                "inferred from the dump, so pass an explicit layout with --tensor-maps "
+                "not taken from XLA's GpuKernelSpec header or an explicit file, so pass "
+                "an explicit layout with --tensor-maps "
                 "or search legal boxes with --sweep-tensor-map-tiles"
             )
         return f"{text} ({detail})"

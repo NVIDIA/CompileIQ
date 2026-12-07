@@ -71,13 +71,13 @@ class PtxEntryMeta:
         return bool(self.tensor_map_indices)
 
 
-def resolve_block_size(meta: PtxEntryMeta, requested: int) -> int:
-    """Prefer PTX .reqntid when present; otherwise use the CLI --block-size."""
-    if meta.block_size is not None:
-        return meta.block_size
-    if requested <= 0:
-        raise ValueError("--block-size must be positive")
-    return requested
+def check_block_matches_reqntid(meta: PtxEntryMeta, block: tuple[int, int, int]) -> None:
+    """Reject a launch block that contradicts the PTX `.reqntid` directive."""
+    if meta.reqntid is not None and tuple(meta.reqntid) != tuple(block):
+        raise ValueError(
+            f"GpuKernelSpec block {tuple(block)} does not match PTX .reqntid "
+            f"{meta.reqntid} for {meta.kernel_name}"
+        )
 
 
 def validate_synthetic_launch_params(meta: PtxEntryMeta) -> None:

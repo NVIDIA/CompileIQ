@@ -79,9 +79,10 @@ def test_default_sweep_indices_prefer_guessed_layouts():
     assert default_sweep_indices(specs) == (4, 5)
 
 
-def test_default_sweep_indices_fall_back_to_all():
-    specs = {1: _spec(source="module.txt:fusion.1")}
-    assert default_sweep_indices(specs) == (1,)
+def test_default_sweep_indices_never_sweep_header_layouts():
+    # XLA builds header descriptors itself, so there is nothing to sweep.
+    specs = {1: _spec(source="header:GpuKernelSpec")}
+    assert default_sweep_indices(specs) == ()
 
 
 def test_option_lists_put_the_seed_first():

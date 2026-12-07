@@ -36,6 +36,16 @@ _TENSOR_MAP_DTYPES = {
 
 _SWIZZLE_NAMES = {0: "NONE", 32: "32B", 64: "64B", 128: "128B"}
 
+
+def tensor_map_data_type(dtype: str) -> str | None:
+    """CUtensorMapDataType suffix this launcher encodes for `dtype`, if any.
+
+    XLA encodes descriptors from the element size alone (UINT8/16/32/64), so a
+    float spelling such as `f16` or `bf16` names a different descriptor. Header
+    layouts use the unsigned spelling and so match XLA.
+    """
+    return _TENSOR_MAP_DTYPES.get(dtype)
+
 # A kernel gets 48 KiB of dynamic shared memory unless it opts in, and Hopper
 # tile kernels routinely ask for more, so the opt-in is part of launching them.
 _DEFAULT_MAX_DYNAMIC_SHARED = 48 * 1024

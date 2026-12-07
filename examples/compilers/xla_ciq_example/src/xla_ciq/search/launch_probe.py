@@ -16,11 +16,11 @@ from dataclasses import dataclass, field
 
 from xla_ciq.xla.tensor_map import TensorMapError, TensorMapSpec
 
-# A dumped kernel indexes the shape it was compiled for, not the `--shapes`
-# token being fingerprinted, and its read extent follows from the launch grid.
-# Every candidate therefore carries headroom: a buffer sized to exactly the
-# requested shape can survive one probe launch and then fault mid-search, when
-# a different allocation no longer pads the overrun.
+# Every pointer argument gets one buffer sized from the kernel's largest
+# argument, and a kernel's read extent follows from the launch grid rather
+# than from any one argument. Every candidate therefore carries headroom: a
+# buffer sized exactly can survive one probe launch and then fault mid-search,
+# when a different allocation no longer pads the overrun.
 _FOOTPRINT_MULTIPLIERS = (2, 8)
 _PROBE_TIMEOUT_S = 120.0
 
