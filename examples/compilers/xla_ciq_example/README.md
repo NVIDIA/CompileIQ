@@ -96,8 +96,11 @@ To produce a database XLA will apply, you also need:
 - an XLA build at or after openxla/xla commit `af18050`, which matches
   `cuda_version` on major.minor (it also includes the PTX header from
   openxla/xla#53032 and the database support from `4eb573d`);
-- libnvptxcompiler from CUDA 13.5 or newer. With an older library, XLA
-  reports that it does not support ACFs when a database is configured; and
+- libnvptxcompiler from CUDA 13.5 or newer. CUDA 13.3 added
+  `--apply-controls` to the `ptxas` and `nvcc` binaries, but the
+  libnvptxcompiler library that XLA calls accepts it only from 13.5. With an
+  older library, XLA reports that it does not support ACFs when a database is
+  configured; and
 - XLA flags that select libnvptxcompiler rather than nvJitLink (see
   [step 3](#3-run-xla-with-the-database)).
 
@@ -188,7 +191,8 @@ Not every kernel in a program can be tuned:
 
 Run `bundle populate` with `--arch` set to the ptxas target name XLA uses for
 the GPU (for example `sm_90a` on H100) and `--cuda-version` set to the
-libnvptxcompiler major.minor XLA will load (for example `13.5`). Both
+libnvptxcompiler major.minor XLA will load (for example `13.5`; versions
+below 13.5 are refused, since XLA applies no ACFs with them). Both
 `populate` and `evaluate` default to `--arch sm_90a` and
 `--cuda-version 13.5`, so set them explicitly for any other GPU or CUDA
 release. Real timing requires an explicit `--real` flag (see
@@ -214,7 +218,8 @@ For each kernel, the example:
 
 1. unescapes the fingerprint; the unescaped string is the database key;
 2. launches with the header's grid, block, and shared memory, after checking
-   the block against any PTX `.reqntid`;
+   the block against any PTX `.reqntid` (a kernel whose block contradicts it
+   is skipped);
 3. sizes zero-filled pointer buffers from the largest argument in the header
    (raised by `--min-arg-bytes`), with extra headroom found by an
    out-of-process probe;
@@ -309,7 +314,9 @@ interleaving or non-dense strides are not supported by the synthetic launcher,
 so populate skips those kernels.
 
 Tile sweeping (`--sweep-tensor-map-tiles`) is retained as an experiment. It
-searches legal box and swizzle settings jointly with PTXAS controls, but a
+searches legal box and swizzle settings jointly with PTXAS controls for
+hand-written layouts only; header layouts are never swept, and a kernel whose
+layouts all come from the header is searched over PTXAS controls alone. A
 winner whose box or swizzle differs from the seed is rejected before the
 database is written. A seed-equivalent winner is stored.
 
@@ -323,7 +330,7 @@ python -m xla_ciq.cli bundle inspect ./compileiq_db.pb --json
 Inspection lists each fingerprint and its `(gpu_arch, cuda_version)` entries
 with content sizes and SHA-256 digests. It exits non-zero and lists problems
 when an entry is one XLA would never select: a `cuda_version` not in `X.Y`
-form, an unrecognized `gpu_arch`, empty content, or a duplicate
+form or below 13.5, an unrecognized `gpu_arch`, empty content, or a duplicate
 `(gpu_arch, cuda_version)` that the first entry shadows.
 
 ## Check selection and re-measure

@@ -58,7 +58,12 @@ def prepare_launch(
         )
     validate_synthetic_launch_params(meta)
     launch = header.launch
-    check_block_matches_reqntid(meta, launch.block)
+    try:
+        check_block_matches_reqntid(meta, launch.block)
+    except ValueError as exc:
+        # The header's block cannot launch this PTX; skip the kernel rather
+        # than abort a multi-kernel run.
+        raise UnlaunchableShapeError(str(exc)) from exc
 
     header_specs: dict[int, TensorMapSpec] = {}
     header_errors: dict[int, str] = {}

@@ -12,7 +12,7 @@ from xla_ciq.db import (
     load_db,
     major_minor,
     new_db,
-    normalize_cuda_version,
+    require_supported_cuda_version,
     remove_acf,
     save_db,
     upsert_acf,
@@ -48,23 +48,27 @@ def collect_kernels(
     header for kernels that have a GpuKernelSpec.
     """
     found: list[tuple[Path, PtxKernelHeader]] = []
+    seen_paths: set[Path] = set()
     for path in inputs:
         if not path.is_file():
             raise PtxHeaderError(f"input not found: {path}")
         if path.suffix.lower() != ".ptx":
             raise PtxHeaderError(f"unsupported input {path}; expected a dumped .ptx file")
         found.append((path, require_ptx_header(path)))
+        seen_paths.add(path.resolve())
     if dump_dir is not None:
         if not dump_dir.is_dir():
             raise PtxHeaderError(f"dump directory not found: {dump_dir}")
         for path in sorted(dump_dir.rglob("*.ptx")):
-            if any(path.resolve() == p.resolve() for p, _ in found):
+            resolved = path.resolve()
+            if not path.is_file() or resolved in seen_paths:
                 continue
             header = read_ptx_header(path)
             if header is None:
                 print(f"note: no GpuKernelSpec header, skipped: {path}", file=sys.stderr)
                 continue
             found.append((path, header))
+            seen_paths.add(resolved)
     if kernel_names:
         wanted = set(kernel_names)
         found = [(p, h) for p, h in found if h.kernel_name in wanted]
@@ -103,7 +107,7 @@ def run_populate(
 ) -> int:
     try:
         gpu_arch = validate_gpu_arch(arch)
-        db_cuda_version = normalize_cuda_version(cuda_version)
+        db_cuda_version = require_supported_cuda_version(cuda_version)
     except DbError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -155,9 +159,15 @@ def run_populate(
                 results.append(("preserved", header, content_sha256(existing.content)))
                 continue
 
+            try:
+                source_bytes = ptx_path.read_bytes()
+            except OSError as exc:
+                print(f"error: cannot read {ptx_path}: {exc}", file=sys.stderr)
+                print("CompileIqDb not modified.", file=sys.stderr)
+                return 2
             request = SearchRequest(
                 input_path=ptx_path,
-                source_bytes=ptx_path.read_bytes(),
+                source_bytes=source_bytes,
                 header=header,
                 arch=gpu_arch,
                 cuda_version=major_minor(db_cuda_version),

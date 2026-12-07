@@ -217,14 +217,23 @@ class CompileIqRuntimeEngine:
         ptxas_space = PtxasSearchSpace(version=cuda_version, tag=search_space_tag)
         search_space: object = ptxas_space
         sweep_indices: tuple[int, ...] = ()
-        if request.sweep_tensor_map_tiles:
+        sweep_tiles = request.sweep_tensor_map_tiles
+        if sweep_tiles:
             if not tensor_maps:
                 raise SearchError(
                     "--sweep-tensor-map-tiles requires at least one tensor map "
                     "layout (from the GpuKernelSpec header or --tensor-maps)"
                 )
+            sweep_indices = default_sweep_indices(tensor_maps)
+            if not sweep_indices:
+                # XLA builds header descriptors itself, so their tiles are fixed.
+                sweep_tiles = False
+                notes.append(
+                    "REAL: tile sweep skipped; every tensor map comes from the "
+                    "GpuKernelSpec header, whose layout XLA fixes"
+                )
+        if sweep_tiles:
             try:
-                sweep_indices = default_sweep_indices(tensor_maps)
                 tile_space = build_tile_search_space(
                     tensor_maps, sweep_indices=sweep_indices
                 )
@@ -243,7 +252,7 @@ class CompileIqRuntimeEngine:
             )
 
         search_kwargs_extra: dict = {}
-        if request.sweep_tensor_map_tiles:
+        if sweep_tiles:
             # A rigid kernel rejects most non-seed tiles, so an unlucky first
             # generation must not abort a search that can still fall back to the
             # seed layout.
@@ -302,7 +311,7 @@ class CompileIqRuntimeEngine:
                     f"dims={spec.dims} box={spec.box} swizzle={spec.swizzle_bytes}B"
                 )
 
-        if request.sweep_tensor_map_tiles:
+        if sweep_tiles:
             _require_seed_equivalent_winner(
                 seed_maps=tensor_maps,
                 winning_maps=winning_maps,

@@ -16,7 +16,7 @@ def run_xla_inspect(
     as_json: bool = False,
 ) -> int:
     if path.is_dir():
-        ptx_files = sorted(path.rglob("*.ptx"))
+        ptx_files = sorted(p for p in path.rglob("*.ptx") if p.is_file())
     elif path.is_file():
         ptx_files = [path]
     else:
@@ -40,6 +40,9 @@ def run_xla_inspect(
         kernels.append(header.as_dict())
 
     if kernel_name is not None and not kernels:
+        # A malformed or unreadable candidate may be the kernel asked for.
+        for error in errors:
+            print(f"error: {error['source']}: {error['error']}", file=sys.stderr)
         print(f"error: no PTX header for kernel {kernel_name!r} under {path}", file=sys.stderr)
         return 2
 

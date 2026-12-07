@@ -16,6 +16,7 @@ from xla_ciq.db import (
     new_db,
     normalize_cuda_version,
     remove_acf,
+    require_supported_cuda_version,
     save_db,
     upsert_acf,
     validate_gpu_arch,
@@ -55,10 +56,39 @@ def test_gpu_arch_accepts_ptxas_target_names(arch):
     assert validate_gpu_arch(arch) == arch
 
 
-@pytest.mark.parametrize("arch", ["90a", "compute_90a", "SM_90A", "sm90a", ""])
+@pytest.mark.parametrize(
+    "arch", ["90a", "compute_90a", "SM_90A", "sm90a", "", "sm_\u0669\u0660a"]
+)
 def test_gpu_arch_rejects_other_spellings(arch):
     with pytest.raises(DbError):
         validate_gpu_arch(arch)
+
+
+@pytest.mark.parametrize("stored", ["sm_90a\n", "sm_\u0669\u0660a"])
+def test_inspect_rejects_arch_xla_cannot_match(stored):
+    db = new_db()
+    db.control_files[FP].files.add(content=b"x", gpu_arch=stored, cuda_version="13.5")
+    assert any("not a ptxas target name" in p for p in db_problems(db))
+
+
+def test_target_cuda_version_must_be_13_5_or_newer():
+    assert require_supported_cuda_version("13.5.2") == "13.5"
+    assert require_supported_cuda_version("14.0") == "14.0"
+    with pytest.raises(DbError, match="below 13.5"):
+        require_supported_cuda_version("13.4")
+
+
+def test_inspect_flags_entries_below_13_5():
+    db = new_db()
+    db.control_files[FP].files.add(content=b"x", gpu_arch="sm_90a", cuda_version="13.4")
+    assert any("below 13.5" in p for p in db_problems(db))
+
+
+def test_unwritable_destination_is_a_db_error(tmp_path):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("")
+    with pytest.raises(DbError, match="cannot write CompileIqDb"):
+        save_db(blocker / "db.pb", new_db())
 
 
 def test_writer_uses_xla_field_values():
@@ -214,7 +244,7 @@ def test_failed_save_removes_its_temp_file_and_keeps_the_old_db(tmp_path, monkey
         raise OSError("disk full")
 
     monkeypatch.setattr(os, "replace", failing_replace)
-    with pytest.raises(OSError, match="disk full"):
+    with pytest.raises(DbError, match=r"cannot write CompileIqDb .*disk full"):
         save_db(path, new_db())
     assert [p.name for p in tmp_path.iterdir()] == ["db.pb"]
     assert path.read_bytes() == before

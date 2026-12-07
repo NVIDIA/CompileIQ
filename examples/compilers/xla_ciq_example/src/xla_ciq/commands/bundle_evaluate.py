@@ -12,7 +12,7 @@ from xla_ciq.db import (
     content_sha256,
     find_acf,
     load_db,
-    normalize_cuda_version,
+    require_supported_cuda_version,
     validate_gpu_arch,
 )
 from xla_ciq.search.kernel_launch import prepare_launch
@@ -66,7 +66,7 @@ def run_bundle_evaluate(
         return 2
     try:
         gpu_arch = validate_gpu_arch(arch)
-        db_cuda_version = normalize_cuda_version(cuda_version)
+        db_cuda_version = require_supported_cuda_version(cuda_version)
     except DbError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -217,7 +217,7 @@ def _measure(
                 tensor_map_overrides=overrides,
                 min_arg_bytes=min_arg_bytes,
             )
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             raise SearchError(str(exc)) from exc
         if not prepared.plan.is_complete:
             raise UnlaunchableShapeError(prepared.plan.describe_gap(prepared.meta))

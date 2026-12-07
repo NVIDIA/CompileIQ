@@ -340,7 +340,10 @@ def parse_ptx_header(text: str, *, source: str = "") -> PtxKernelHeader | None:
 
 
 def read_ptx_header(path: Path) -> PtxKernelHeader | None:
-    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise PtxHeaderError(f"cannot read {path}: {exc}") from exc
     return parse_ptx_header(text, source=str(path))
 
 

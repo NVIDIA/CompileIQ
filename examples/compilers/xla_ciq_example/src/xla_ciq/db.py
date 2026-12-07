@@ -34,8 +34,12 @@ CompileIqDb = compileiq_db_pb2.CompileIqDb
 AdvancedControlFile = compileiq_db_pb2.AdvancedControlFile
 AdvancedControlFiles = compileiq_db_pb2.AdvancedControlFiles
 
-_CUDA_VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
-_GPU_ARCH_RE = re.compile(r"^sm_\d+[af]?$")
+# ASCII digits only, matched with fullmatch: XLA compares exact ASCII strings.
+_CUDA_VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)(?:\.([0-9]+))?")
+_GPU_ARCH_RE = re.compile(r"sm_[0-9]+[af]?")
+
+# XLA refuses to apply ACFs with a libnvptxcompiler older than this.
+MIN_CUDA_VERSION = (13, 5)
 
 
 class DbError(ValueError):
@@ -49,7 +53,7 @@ def normalize_cuda_version(value: str) -> str:
     value from libnvptxcompiler's major and minor only, and the compiler
     accepts an ACF tuned on any patch release of the same major.minor.
     """
-    match = _CUDA_VERSION_RE.match(str(value).strip())
+    match = _CUDA_VERSION_RE.fullmatch(str(value).strip())
     if not match:
         raise DbError(f"invalid CUDA version {value!r}; expected X.Y or X.Y.Z")
     major, minor, _patch = match.groups()
@@ -68,6 +72,22 @@ def _is_canonical_cuda_version(value: str) -> bool:
         return False
 
 
+def _below_minimum(cuda_version: str) -> bool:
+    major, minor = normalize_cuda_version(cuda_version).split(".")
+    return (int(major), int(minor)) < MIN_CUDA_VERSION
+
+
+def require_supported_cuda_version(value: str) -> str:
+    """Normalize a target CUDA version and require one XLA can apply ACFs with."""
+    version = normalize_cuda_version(value)
+    if _below_minimum(version):
+        raise DbError(
+            f"CUDA version {value!r} is below 13.5; XLA does not apply ACFs with "
+            "an older libnvptxcompiler"
+        )
+    return version
+
+
 def major_minor(cuda_version: str) -> str:
     """`13.5.0` or `13.5` -> `13.5`, the form CompileIQ search spaces use."""
     return normalize_cuda_version(cuda_version)
@@ -76,7 +96,7 @@ def major_minor(cuda_version: str) -> str:
 def validate_gpu_arch(value: str) -> str:
     """Check an architecture string has the `GetPtxAsTargetName()` form."""
     arch = str(value).strip()
-    if not _GPU_ARCH_RE.match(arch):
+    if not _GPU_ARCH_RE.fullmatch(arch):
         raise DbError(
             f"invalid gpu_arch {value!r}; expected a ptxas target name such as "
             "sm_90a or sm_100a"
@@ -141,22 +161,30 @@ def load_db(path: Path) -> CompileIqDb:
 
 
 def save_db(path: Path, db: CompileIqDb, *, text: bool | None = None) -> None:
-    """Write atomically; text format when the suffix is .txt/.textproto/.pbtxt."""
+    """Write atomically; text format when the suffix is .txt/.textproto/.pbtxt.
+
+    Filesystem failures are reported as DbError naming the destination.
+    """
     payload = encode_db(db, text=is_text_path(path) if text is None else text)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    mode = _file_mode(path)
-    # A unique name per save, so concurrent saves never share a temp file.
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mode = _file_mode(path)
+        # A unique name per save, so concurrent saves never share a temp file.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+        )
+    except OSError as exc:
+        raise DbError(f"cannot write CompileIqDb {path}: {exc}") from exc
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
         os.chmod(tmp, mode)
         os.replace(tmp, path)
-    except BaseException:
+    except BaseException as exc:
         tmp.unlink(missing_ok=True)
+        if isinstance(exc, OSError):
+            raise DbError(f"cannot write CompileIqDb {path}: {exc}") from exc
         raise
 
 
@@ -260,7 +288,12 @@ def db_problems(db: CompileIqDb) -> list[str]:
                     f"{where} cuda_version {acf.cuda_version!r} is not X.Y as "
                     "XLA writes it (for example '13.5'), so XLA never matches it"
                 )
-            if not _GPU_ARCH_RE.match(acf.gpu_arch):
+            elif _below_minimum(acf.cuda_version):
+                problems.append(
+                    f"{where} cuda_version {acf.cuda_version!r} is below 13.5; XLA "
+                    "does not apply ACFs with an older libnvptxcompiler"
+                )
+            if not _GPU_ARCH_RE.fullmatch(acf.gpu_arch):
                 problems.append(f"{where} gpu_arch {acf.gpu_arch!r} is not a ptxas target name")
             key = (acf.gpu_arch, acf.cuda_version)
             if key in seen:

@@ -148,22 +148,20 @@ def build_tile_search_space(
 
 
 def default_sweep_indices(specs: dict[int, TensorMapSpec]) -> tuple[int, ...]:
-    """Prefer sweeping guessed/file layouts; fall back to every descriptor.
+    """Return the hand-written layouts to sweep; never header layouts.
 
-    Layouts from XLA's GpuKernelSpec header are what XLA launches with.
-    Hand-written layouts from ``--tensor-maps`` are the ones we do not trust,
-    so they are swept first.
+    Layouts from XLA's GpuKernelSpec header are what XLA launches with, and a
+    CompileIqDb cannot carry a different box or swizzle for them. Only
+    hand-written layouts (from ``--tensor-maps`` or guesses) are swept. The
+    result is empty when every layout comes from the header.
     """
-    guessed = [
+    return tuple(
         index
         for index, spec in sorted(specs.items())
         if spec.source.startswith("file:")
         or spec.source.startswith("guess:")
         or spec.source == "explicit"
-    ]
-    if guessed:
-        return tuple(guessed)
-    return tuple(sorted(specs))
+    )
 
 
 def _option_index(value: Any, count: int) -> int:

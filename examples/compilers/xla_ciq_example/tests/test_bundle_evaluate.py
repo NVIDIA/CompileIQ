@@ -69,4 +69,5 @@ def test_bundle_evaluate_rejects_bad_options(tmp_path):
     base = ["bundle", "evaluate", str(path), "--input", str(DEMO_PTX)]
     assert main([*base, "--rounds", "0"]) == 2
     assert main([*base, "--cuda-version", "13"]) == 2
+    assert main([*base, "--cuda-version", "13.4"]) == 2
     assert main(["bundle", "evaluate", str(tmp_path / "nope.pb"), "--input", str(DEMO_PTX)]) == 2

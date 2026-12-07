@@ -235,7 +235,8 @@ def test_prepare_launch_uses_header_layout_and_footprint():
 def test_prepare_launch_rejects_block_that_contradicts_reqntid():
     spec = TMA_SPEC.replace("x: 128", "x: 64")
     header = parse_ptx_header(with_header("fp", spec, TMA_STORE_PTX))
-    with pytest.raises(ValueError, match="reqntid"):
+    # Skipped as unlaunchable, so one such kernel does not abort a whole run.
+    with pytest.raises(UnlaunchableShapeError, match="reqntid"):
         prepare_launch(header=header, ptx_text=TMA_STORE_PTX)
 
 

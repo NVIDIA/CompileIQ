@@ -55,6 +55,7 @@ def test_populate_normalizes_cuda_version_and_arch(tmp_path):
     ("option", "value", "message"),
     [
         ("--cuda-version", "13", "expected X.Y"),
+        ("--cuda-version", "13.4", "below 13.5"),
         ("--arch", "90a", "ptxas target name"),
     ],
 )

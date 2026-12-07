@@ -46,5 +46,23 @@ def test_cli_xla_inspect_reports_malformed_header(tmp_path, capsys):
     assert "GpuKernelSpec" in capsys.readouterr().err
 
 
+def test_cli_xla_inspect_skips_directories_named_ptx(tmp_path, capsys):
+    (tmp_path / "cache.ptx").mkdir()
+    (tmp_path / "kernel.ptx").write_text(DEMO_PTX.read_text())
+    assert main(["xla", "inspect", str(tmp_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [k["kernel_name"] for k in payload["kernels"]] == ["fusion_demo"]
+    assert payload["errors"] == []
+
+
+def test_cli_xla_inspect_kernel_miss_keeps_parse_errors(tmp_path, capsys):
+    bad = tmp_path / "bad.ptx"
+    bad.write_text("// Fingerprint: fp\n.version 8.0\n")
+    assert main(["xla", "inspect", str(tmp_path), "--kernel-name", "fusion_demo"]) == 2
+    err = capsys.readouterr().err
+    assert "bad.ptx" in err and "GpuKernelSpec" in err
+    assert "no PTX header for kernel 'fusion_demo'" in err
+
+
 def test_cli_xla_inspect_missing_path(tmp_path):
     assert main(["xla", "inspect", str(tmp_path / "missing")]) == 2
