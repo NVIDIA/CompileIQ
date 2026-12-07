@@ -20,7 +20,7 @@ when it compiles PTX with libnvptxcompiler. XLA reads the database as text or
 binary protobuf and requires `format_version == 0`. For each kernel it looks
 up the kernel fingerprint and applies the first ACF whose `gpu_arch` equals
 `GetPtxAsTargetName()` (for example `sm_90a`) and whose `cuda_version`
-equals the loaded libnvptxcompiler's major.minor (for example `13.5`), passing `--apply-controls=<tmpfile>` to
+equals the linked libnvptxcompiler's major.minor (for example `13.5`), passing `--apply-controls=<tmpfile>` to
 the compiler. Kernels without a matching entry compile without an ACF.
 
 Since openxla/xla#53032, XLA also writes a two-line header at the top of each
@@ -88,19 +88,29 @@ from `thunk_sequence.txt` and HLO text in the dump. Those are removed:
 - Click and protobuf for mock and inspection commands
 - For illustrative real timing: CUDA Python, a compatible NVIDIA GPU, and a
   CUDA Toolkit whose `ptxas` is on `PATH`. That `ptxas` should be the same
-  CUDA major.minor release as the libnvptxcompiler XLA will load, since an
-  ACF is tuned for one compiler version.
+  CUDA major.minor release as the libnvptxcompiler XLA was built with, since
+  an ACF is tuned for one compiler version.
 
 To produce a database XLA will apply, you also need:
 
 - an XLA build at or after openxla/xla commit `af18050`, which matches
   `cuda_version` on major.minor (it also includes the PTX header from
   openxla/xla#53032 and the database support from `4eb573d`);
-- libnvptxcompiler from CUDA 13.5 or newer. CUDA 13.3 added
-  `--apply-controls` to the `ptxas` and `nvcc` binaries, but the
-  libnvptxcompiler library that XLA calls accepts it only from 13.5. With an
-  older library, XLA reports that it does not support ACFs when a database is
-  configured; and
+- that XLA build compiled with libnvptxcompiler support, which open-source
+  builds leave off by default. Enable it with the Bazel option
+  `--//xla/stream_executor/cuda:enable_libnvptxcompiler_support=true`
+  (when XLA is built inside another project, such as JAX, set the same
+  option on XLA's repository). Without it, XLA rejects
+  `--xla_gpu_enable_libnvptxcompiler=true` when it parses `XLA_FLAGS`, so even
+  the dump in step 1 fails;
+- CUDA 13.5 or newer for that build. libnvptxcompiler is linked into XLA when
+  it is built, so its version is the build's CUDA version; for a hermetic
+  CUDA build, set `--repo_env=HERMETIC_CUDA_VERSION` to a 13.5 release (XLA's
+  default at `af18050` is 13.4.1). CUDA 13.3 added `--apply-controls` to the
+  `ptxas` and `nvcc` binaries, but the libnvptxcompiler library that XLA
+  calls accepts it only from 13.5. With an older library, every kernel compile
+  fails with "Current libnvptxcompiler does not support ACF." while a database
+  is configured; and
 - XLA flags that select libnvptxcompiler rather than nvJitLink (see
   [step 3](#3-run-xla-with-the-database)).
 
@@ -158,7 +168,9 @@ Run your program with an XLA build at or after `af18050` and these flags.
 XLA writes PTX files to the dump directory only when
 `--xla_dump_emitter_re` is set, and the libnvptxcompiler flags match the
 ones used in [step 3](#3-run-xla-with-the-database), so the dumped kernels
-are compiled the same way as when XLA applies the database:
+are compiled the same way as when XLA applies the database. If XLA stops at
+startup because it cannot set `xla_gpu_enable_libnvptxcompiler`, the build
+lacks libnvptxcompiler support (see [Requirements](#requirements)):
 
 ```bash
 export XLA_FLAGS="--xla_dump_to=<dump-dir> --xla_dump_emitter_re=ptx \
@@ -191,7 +203,7 @@ Not every kernel in a program can be tuned:
 
 Run `bundle populate` with `--arch` set to the ptxas target name XLA uses for
 the GPU (for example `sm_90a` on H100) and `--cuda-version` set to the
-libnvptxcompiler major.minor XLA will load (for example `13.5`; versions
+libnvptxcompiler major.minor XLA was built with (for example `13.5`; versions
 below 13.5 are refused, since XLA applies no ACFs with them). Both
 `populate` and `evaluate` default to `--arch sm_90a` and
 `--cuda-version 13.5`, so set them explicitly for any other GPU or CUDA
@@ -285,7 +297,7 @@ isolated worker so a timeout or CUDA fault cannot contaminate a later
 candidate.
 
 The `ptxas` used for timing should be the same CUDA release as the
-libnvptxcompiler XLA will load, since an ACF is tuned for one compiler
+libnvptxcompiler XLA was built with, since an ACF is tuned for one compiler
 version.
 
 `--task-timeout` is CompileIQ's per-objective timeout. It is not an overall
