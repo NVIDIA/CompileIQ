@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -250,6 +251,7 @@ def test_failed_save_removes_its_temp_file_and_keeps_the_old_db(tmp_path, monkey
     assert path.read_bytes() == before
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows chmod sets only the read-only flag")
 def test_save_keeps_the_existing_file_mode(tmp_path):
     path = tmp_path / "db.pb"
     save_db(path, new_db())
